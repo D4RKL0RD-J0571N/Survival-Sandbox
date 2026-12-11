@@ -1,0 +1,6 @@
+{
+  "name": "Stratawild",
+  "description": "A high-resolution top-down 2D survival sandbox with deterministic connected regions, underground caverns, hybrid mining, crafting, IndexedDB persistence, and integrated developer tools.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

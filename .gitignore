@@ -1,0 +1,40 @@
+# Dependencies
+node_modules/
+
+# Production & platform build artifacts
+build/
+dist/
+release/
+coverage/
+*.tsbuildinfo
+
+# Local platform project build outputs
+android/app/build/
+android/.gradle/
+android/local.properties
+*.apk
+*.aab
+*.keystore
+*.jks
+
+# Large raw AI generation source dumps (active optimized assets live in src/assets/images/)
+Assets/Raw/
+public/assets/aistudio/
+
+# Testing & browser automation scratch
+.playwright-cli/
+playwright-report/
+test-results/
+
+# OS, editor & logs
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+
+# Environment secrets
+.env*
+!.env.example
