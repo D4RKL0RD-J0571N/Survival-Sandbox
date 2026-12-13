@@ -2,28 +2,55 @@ import { createDefaultConfig, SAVE_SCHEMA_VERSION } from '../data/config';
 import { BIOMES, CREATURES, DEPTH_LAYERS, ITEMS, OBJECTS, TILES } from '../data/definitions';
 import type {
   AppConfig,
+  AttributeId,
   CreatureDefId,
   DebugOverlayFlags,
   Direction,
   EditorBrushState,
+  InventorySlot,
   ItemId,
-  ObjectDefId,
+  PerkId,
   PlacedObjectInstance,
+  PlayerRpgState,
   ProjectileInstance,
   RegionRuntimeState,
   RegionTopologyNode,
   RunStats,
+  SkillId,
   TileId,
   WorldSaveData,
 } from '../data/types';
 import { EventBus } from './eventBus';
 import { createRng } from './prng';
 import {
+  allocateAttributePoint,
+  applyOrRefreshStatus,
+  calculateIncomingPlayerDamage,
+  calculatePlayerAttackDamage,
+  computeDerivedStats,
+  type DerivedPlayerStats,
+  equipGearFromInventory,
+  grantActorXp,
+  grantSkillXp,
+  PERK_DEFS,
+  removeStatusEffect,
+  SKILL_DEFS,
+  STATUS_DEFS,
+  tickSurvivalAndStatuses,
+  unequipGearToInventory,
+  unlockPerk,
+  xpRequiredForLevel,
+} from './rpg';
+import {
   addItemToInventory,
-  consumeItemFromInventory,
+  consumeFromSlot,
+  consumeItemAtSlot,
   craftRecipe,
+  createEmptyContainer,
   createInitialPlayer,
+  equipInventorySlot,
   evaluateObjectHarvest,
+  findFirstConsumableSlot,
   findObjectAtTile,
   getEquippedToolStats,
   HOTBAR_SIZE,
@@ -31,8 +58,10 @@ import {
   isValidItemId,
   isValidObjectId,
   isValidTileId,
+  quickTransferSlot,
   resolveCircleWorldCollision,
   stepCreaturesAI,
+  swapInventorySlots,
 } from './simulation';
 import { exportOverridePack } from '../data/liveOverrides';
 import { soundEngine } from './sound';
@@ -99,6 +128,13 @@ export interface HudSnapshot {
   worldSeed: string;
   regionSeed: number;
   creatureCount: number;
+  rpg: PlayerRpgState;
+  xpToNext: number;
+  armor: number;
+  critChance: number;
+  meleeDamage: number;
+  moveSpeedMultiplier: number;
+  attackSpeedMultiplier: number;
 }
 
 const PARTICLE_POOL_CAPACITY = 512;
@@ -190,8 +226,91 @@ export class GameSession {
       b: new Float32Array(PARTICLE_POOL_CAPACITY),
     };
 
+    this.syncDerivedStats(false);
     this.cameraX = this.world.player.x;
     this.cameraY = this.world.player.y;
+  }
+
+  getDerivedStats(): DerivedPlayerStats {
+    const player = this.world.player;
+    const activeSlot = player.inventory[player.activeHotbarIndex] ?? null;
+    return computeDerivedStats(player.rpg, activeSlot, this.world.configSnapshot);
+  }
+
+  private syncDerivedStats(grantCapacityIncrease = false): DerivedPlayerStats {
+    const player = this.world.player;
+    const prevMaxHp = player.maxHp;
+    const prevMaxSta = player.maxStamina;
+    const derived = this.getDerivedStats();
+    player.maxHp = derived.maxHp;
+    player.maxStamina = derived.maxStamina;
+    if (grantCapacityIncrease) {
+      if (derived.maxHp > prevMaxHp) {
+        player.hp += derived.maxHp - prevMaxHp;
+      }
+      if (derived.maxStamina > prevMaxSta) {
+        player.stamina += derived.maxStamina - prevMaxSta;
+      }
+    }
+    player.hp = Math.max(0, Math.min(player.maxHp, player.hp));
+    player.stamina = Math.max(0, Math.min(player.maxStamina, player.stamina));
+    return derived;
+  }
+
+  private awardProgress(
+    baseActorXp: number,
+    skillId?: SkillId,
+    baseSkillXp = 0,
+    calloutX?: number,
+    calloutY?: number,
+    isCraft = false
+  ): void {
+    const player = this.world.player;
+    const derived = this.getDerivedStats();
+    const mult = derived.xpMultiplier * (isCraft ? derived.craftXpMultiplier : 1);
+
+    let levelsGained = 0;
+    if (skillId && baseSkillXp > 0) {
+      const skRes = grantSkillXp(player.rpg, skillId, Math.max(1, Math.round(baseSkillXp * mult)));
+      levelsGained += skRes.actorLevelResult.levelsGained;
+      if (skRes.levelsGained > 0) {
+        const skName = SKILL_DEFS[skillId].name;
+        this.bus.emit('skillLevelUp', { skillId, level: skRes.newSkillLevel });
+        this.bus.emit('toast', {
+          message: `${skName} Skill reached Rank ${skRes.newSkillLevel}!`,
+          tone: 'success',
+        });
+      }
+    }
+
+    if (baseActorXp > 0) {
+      const actRes = grantActorXp(player.rpg, Math.max(1, Math.round(baseActorXp * mult)));
+      levelsGained += actRes.levelsGained;
+    }
+
+    if (levelsGained > 0) {
+      this.syncDerivedStats(true);
+      player.hp = player.maxHp;
+      player.stamina = player.maxStamina;
+      soundEngine.playCraft();
+      const cx = calloutX ?? player.x;
+      const cy = calloutY ?? player.y;
+      this.spawnBurst(player.x, player.y, 24, 0.98, 0.84, 0.32);
+      this.addCallout(cx, cy - 46, `LEVEL ${player.rpg.level}!`, '#fde047');
+      this.bus.emit('levelUp', {
+        level: player.rpg.level,
+        attrPoints: player.rpg.attributePoints,
+        perkPoints: player.rpg.perkPoints,
+      });
+      this.bus.emit('toast', {
+        message: `Level ${player.rpg.level}! +${levelsGained * 2} Attribute & +${levelsGained} Perk pt — press [K]`,
+        tone: 'success',
+      });
+    } else {
+      this.syncDerivedStats(false);
+    }
+
+    this.bus.emit('rpgChanged', { reason: 'progress' });
   }
 
   static createNew(seedText: string, worldName = 'Frontier Expedition', customConfig?: AppConfig): GameSession {
@@ -257,7 +376,199 @@ export class GameSession {
   setHotbarIndex(index: number): void {
     const clamped = Math.max(0, Math.min(HOTBAR_SIZE - 1, index));
     this.world.player.activeHotbarIndex = clamped;
+    this.syncDerivedStats(false);
     this.bus.emit('inventoryChanged', { reason: 'hotbar_select' });
+  }
+
+  swapSlots(fromIndex: number, toIndex: number): boolean {
+    const res = swapInventorySlots(this.world.player.inventory, fromIndex, toIndex);
+    if (!res.changed) return false;
+    this.syncDerivedStats(false);
+    soundEngine.playPlace();
+    this.bus.emit('inventoryChanged', { reason: res.action });
+    return true;
+  }
+
+  equipSlot(slotIndex: number): number {
+    const player = this.world.player;
+    const itemBefore = player.inventory[slotIndex];
+    const res = equipInventorySlot(player.inventory, slotIndex, player.activeHotbarIndex);
+    player.activeHotbarIndex = res.activeHotbarIndex;
+    this.syncDerivedStats(false);
+    if (res.moved && itemBefore) {
+      const def = ITEMS[itemBefore.itemId];
+      soundEngine.playPlace();
+      this.bus.emit('toast', {
+        message: `Equipped ${def.name} in Slot ${res.activeHotbarIndex + 1}`,
+        tone: 'info',
+      });
+    }
+    this.bus.emit('inventoryChanged', { reason: 'equip' });
+    return res.activeHotbarIndex;
+  }
+
+  spendAttributePoint(attrId: AttributeId): boolean {
+    const res = allocateAttributePoint(this.world.player.rpg, attrId);
+    if (!res.ok) {
+      if (res.reason) this.bus.emit('toast', { message: res.reason, tone: 'warn' });
+      return false;
+    }
+    this.syncDerivedStats(true);
+    soundEngine.playCraft();
+    this.bus.emit('rpgChanged', { reason: 'attribute' });
+    this.regionDirty = true;
+    return true;
+  }
+
+  spendPerkPoint(perkId: PerkId): boolean {
+    const res = unlockPerk(this.world.player.rpg, perkId);
+    if (!res.ok) {
+      if (res.reason) this.bus.emit('toast', { message: res.reason, tone: 'warn' });
+      return false;
+    }
+    this.syncDerivedStats(true);
+    soundEngine.playCraft();
+    this.bus.emit('toast', {
+      message: `Unlocked Perk: ${PERK_DEFS[perkId].name}`,
+      tone: 'success',
+    });
+    this.bus.emit('rpgChanged', { reason: 'perk' });
+    this.regionDirty = true;
+    return true;
+  }
+
+  equipArmorOrCharm(slotIndex: number): boolean {
+    const player = this.world.player;
+    const res = equipGearFromInventory(player.inventory, player.rpg, slotIndex);
+    if (!res.ok || !res.equippedItemId) {
+      if (res.reason) this.bus.emit('toast', { message: res.reason, tone: 'warn' });
+      return false;
+    }
+    this.syncDerivedStats(false);
+    soundEngine.playPlace();
+    this.bus.emit('toast', {
+      message: `Equipped ${ITEMS[res.equippedItemId].name} (${res.slotType === 'armor' ? 'Armor' : 'Charm'})`,
+      tone: 'info',
+    });
+    this.bus.emit('inventoryChanged', { reason: 'equip_gear' });
+    this.bus.emit('rpgChanged', { reason: 'equip_gear' });
+    this.regionDirty = true;
+    return true;
+  }
+
+  unequipArmorOrCharm(slotType: 'armor' | 'charm'): boolean {
+    const player = this.world.player;
+    const res = unequipGearToInventory(player.inventory, player.rpg, slotType);
+    if (!res.ok || !res.unequippedItemId) {
+      if (res.reason) this.bus.emit('toast', { message: res.reason, tone: 'warn' });
+      return false;
+    }
+    this.syncDerivedStats(false);
+    soundEngine.playPlace();
+    this.bus.emit('toast', {
+      message: `Unequipped ${ITEMS[res.unequippedItemId].name}`,
+      tone: 'info',
+    });
+    this.bus.emit('inventoryChanged', { reason: 'unequip_gear' });
+    this.bus.emit('rpgChanged', { reason: 'unequip_gear' });
+    this.regionDirty = true;
+    return true;
+  }
+
+  getContainerSlots(containerId: string): Array<InventorySlot | null> {
+    if (!this.activeRegion.containers[containerId]) {
+      this.activeRegion.containers[containerId] = createEmptyContainer();
+    }
+    return this.activeRegion.containers[containerId];
+  }
+
+  transferContainerSlot(containerId: string, source: 'player' | 'chest', slotIdx: number): boolean {
+    const chest = this.getContainerSlots(containerId);
+    const playerInv = this.world.player.inventory;
+    const res =
+      source === 'player'
+        ? quickTransferSlot(playerInv, slotIdx, chest)
+        : quickTransferSlot(chest, slotIdx, playerInv);
+    if (res.moved <= 0) {
+      if (res.itemId) {
+        this.bus.emit('toast', {
+          message: source === 'player' ? 'Supply Trunk is full.' : 'Explorer Satchel is full.',
+          tone: 'warn',
+        });
+      }
+      return false;
+    }
+    this.activeRegion.modifiedByPlayer = true;
+    this.regionDirty = true;
+    soundEngine.playPlace();
+    this.syncDerivedStats(false);
+    this.bus.emit('inventoryChanged', { reason: 'container_transfer' });
+    return true;
+  }
+
+  swapContainerSlot(containerId: string, fromIdx: number, toIdx: number): boolean {
+    const chest = this.getContainerSlots(containerId);
+    const res = swapInventorySlots(chest, fromIdx, toIdx);
+    if (!res.changed) return false;
+    this.activeRegion.modifiedByPlayer = true;
+    this.regionDirty = true;
+    soundEngine.playPlace();
+    this.bus.emit('inventoryChanged', { reason: 'container_swap' });
+    return true;
+  }
+
+  consumeSlot(slotIndex: number): boolean {
+    if (this.isGameOver) return false;
+    const player = this.world.player;
+    const derived = this.getDerivedStats();
+    const res = consumeItemAtSlot(player, slotIndex, derived.healingEffectiveness);
+    if (!res.consumed) {
+      if (res.reason === 'full') {
+        this.bus.emit('toast', {
+          message: 'Vitality, Stamina & Hunger are already full.',
+          tone: 'info',
+        });
+      }
+      return false;
+    }
+
+    const def = res.itemId ? ITEMS[res.itemId] : null;
+    const parts: string[] = [];
+    if (res.hpRestored > 0) parts.push(`+${res.hpRestored} HP`);
+    if (res.staminaRestored > 0) parts.push(`+${res.staminaRestored} STA`);
+    if (res.hungerRestored > 0) parts.push(`+${res.hungerRestored} Hunger`);
+    if (res.curedStatuses.length > 0) {
+      parts.push(
+        ...res.curedStatuses.map((id) => `Cured ${STATUS_DEFS[id]?.name ?? id}`)
+      );
+    }
+    const summary = parts.length > 0 ? parts.join(' · ') : 'Nourished';
+
+    soundEngine.playCraft();
+    this.spawnBurst(player.x, player.y, 12, 0.42, 0.92, 0.54);
+    this.addCallout(player.x, player.y - 36, summary, '#86efac');
+    this.bus.emit('toast', {
+      message: `${def ? def.name : 'Consumable'} · ${summary}`,
+      tone: 'success',
+    });
+    this.awardProgress(5, 'survival', 6, player.x, player.y - 16);
+    this.bus.emit('inventoryChanged', { reason: 'consume' });
+    return true;
+  }
+
+  quickConsume(): boolean {
+    if (this.isGameOver) return false;
+    const player = this.world.player;
+    const activeSlot = player.inventory[player.activeHotbarIndex];
+    if (activeSlot && ITEMS[activeSlot.itemId]?.category === 'consumable') {
+      return this.consumeSlot(player.activeHotbarIndex);
+    }
+    const firstIdx = findFirstConsumableSlot(player.inventory);
+    if (firstIdx < 0) {
+      this.bus.emit('toast', { message: 'No consumables in satchel.', tone: 'warn' });
+      return false;
+    }
+    return this.consumeSlot(firstIdx);
   }
 
   /**
@@ -288,19 +599,10 @@ export class GameSession {
     const player = this.world.player;
     const activeSlot = player.inventory[player.activeHotbarIndex];
 
-    // Consumable eat on click
+    // Consumable eat on click (never fall through to swinging bare hands)
     if (activeSlot && ITEMS[activeSlot.itemId].category === 'consumable') {
-      const def = ITEMS[activeSlot.itemId];
-      if (player.hp < player.maxHp || player.stamina < player.maxStamina) {
-        player.hp = Math.min(player.maxHp, player.hp + (def.healHp ?? 0));
-        player.stamina = Math.min(player.maxStamina, player.stamina + (def.healStamina ?? 0));
-        consumeItemFromInventory(player.inventory, activeSlot.itemId, 1);
-        soundEngine.playCraft();
-        this.spawnBurst(player.x, player.y, 10, 0.45, 0.9, 0.52);
-        this.addCallout(player.x, player.y - 36, `+${def.healHp ?? 0} HP`, '#86efac');
-        this.bus.emit('inventoryChanged', { reason: 'consume' });
-        return;
-      }
+      this.consumeSlot(player.activeHotbarIndex);
+      return;
     }
 
     // Placeable structure or floor
@@ -340,7 +642,7 @@ export class GameSession {
       this.activeRegion.tiles[idx] = def.placesTileId;
       this.activeRegion.modifiedByPlayer = true;
       this.regionDirty = true;
-      consumeItemFromInventory(player.inventory, itemId, 1);
+      consumeFromSlot(player.inventory, player.activeHotbarIndex, 1);
       this.world.stats.structuresBuilt++;
       soundEngine.playPlace();
       this.spawnBurst((tx + 0.5) * ts, (ty + 0.5) * ts, 10, 0.82, 0.62, 0.36);
@@ -376,7 +678,7 @@ export class GameSession {
       });
       this.activeRegion.modifiedByPlayer = true;
       this.regionDirty = true;
-      consumeItemFromInventory(player.inventory, itemId, 1);
+      consumeFromSlot(player.inventory, player.activeHotbarIndex, 1);
       this.world.stats.structuresBuilt++;
       soundEngine.playPlace();
       this.spawnBurst((tx + 0.5) * ts, (ty + 0.5) * ts, 12, 0.95, 0.78, 0.42);
@@ -392,8 +694,9 @@ export class GameSession {
     const player = this.world.player;
     const cfg = this.world.configSnapshot;
     const ts = cfg.worldGen.tileSizePx;
+    const derived = this.getDerivedStats();
 
-    if (player.stamina < cfg.gameplay.swingStaminaCost * 0.5) return;
+    if (player.stamina < derived.swingStaminaCost * 0.5) return;
 
     const activeSlot = player.inventory[player.activeHotbarIndex] ?? null;
     const target = resolveCrosshairTarget(
@@ -416,13 +719,22 @@ export class GameSession {
 
     const reachPx = cfg.gameplay.interactReachTiles * ts;
     this.playerSwingAngle = angle;
-    this.playerSwingDist = Math.max(36, Math.min(reachPx * 0.62, Math.hypot(target.hitX - player.x, target.hitY - player.y) * 0.65 || 52));
-    this.playerSwingTimer = 0.24;
-    this.swingCooldown = cfg.gameplay.swingCooldownSec;
-    player.stamina = Math.max(0, player.stamina - cfg.gameplay.swingStaminaCost);
+    this.playerSwingDist = Math.max(
+      36,
+      Math.min(
+        reachPx * 0.62,
+        Math.hypot(target.hitX - player.x, target.hitY - player.y) * 0.65 || 52
+      )
+    );
+    this.playerSwingTimer = 0.24 / Math.min(1.5, derived.attackSpeedMultiplier);
+    this.swingCooldown = cfg.gameplay.swingCooldownSec / derived.attackSpeedMultiplier;
+    player.stamina = Math.max(0, player.stamina - derived.swingStaminaCost);
     soundEngine.playSwing();
 
     const toolStats = getEquippedToolStats(activeSlot);
+    const atkRng = createRng(
+      Math.floor(this.timeSec * 10000) ^ this.activeRegion.regionSeed ^ Math.floor(targetWorldX)
+    );
 
     // 1. Creature combat strike: always hit the exact aimed creature first, plus tight melee cleave
     const struckCreatures = new Set<string>();
@@ -432,18 +744,30 @@ export class GameSession {
       const cdx = c.x - player.x;
       const cdy = c.y - player.y;
       const dist = Math.hypot(cdx, cdy);
-      const dmg = toolStats.combatDamage;
-      c.hp -= dmg;
+      const cDef = CREATURES[c.defId];
+      const atk = calculatePlayerAttackDamage(
+        toolStats.combatDamage,
+        derived,
+        cDef.defense ?? 0,
+        atkRng.next()
+      );
+      c.hp -= atk.damage;
       c.hitFlashTimer = 0.09;
       const nx = cdx / (dist || 1);
       const ny = cdy / (dist || 1);
       c.vx = nx * 240;
       c.vy = ny * 240;
-      this.hitstopTimer = 0.045;
-      this.trauma = Math.min(1, this.trauma + 0.28);
-      this.spawnBurst(c.x, c.y, 16, 0.96, 0.58, 0.32);
-      this.addCallout(c.x, c.y - 34, `-${dmg}`, '#fca5a5');
+      this.hitstopTimer = atk.isCrit ? 0.065 : 0.045;
+      this.trauma = Math.min(1, this.trauma + (atk.isCrit ? 0.42 : 0.28));
+      this.spawnBurst(c.x, c.y, atk.isCrit ? 22 : 16, 0.96, atk.isCrit ? 0.78 : 0.58, 0.32);
+      this.addCallout(
+        c.x,
+        c.y - 34,
+        `-${atk.damage}${atk.isCrit ? ' CRIT!' : ''}`,
+        atk.isCrit ? '#fde047' : '#fca5a5'
+      );
       soundEngine.playHitStone(true);
+      this.awardProgress(0, 'combat', 5, c.x, c.y);
 
       if (c.hp <= 0) {
         c.aiState = 'dying';
@@ -453,8 +777,13 @@ export class GameSession {
         this.hitstopTimer = 0.065;
         this.trauma = Math.min(1, this.trauma + 0.42);
         soundEngine.playBreak();
-        const cDef = CREATURES[c.defId];
         this.grantLoot(cDef.drops, c.x, c.y);
+        if (player.rpg.unlockedPerks.includes('second_wind')) {
+          player.hp = Math.min(player.maxHp, player.hp + 12);
+          player.stamina = Math.min(player.maxStamina, player.stamina + 18);
+          this.addCallout(player.x, player.y - 42, '+12 HP · Second Wind', '#86efac');
+        }
+        this.awardProgress(cDef.xpReward ?? 20, 'combat', 18, c.x, c.y);
       }
     };
 
@@ -488,10 +817,22 @@ export class GameSession {
       }
 
       const targetObj = target.object;
-      const check = evaluateObjectHarvest(targetObj, activeSlot, cfg.gameplay.miningSpeedMultiplier);
+      const objDef = OBJECTS[targetObj.defId];
+      const skillMult =
+        cfg.gameplay.miningSpeedMultiplier *
+        (objDef.preferredTool === 'pickaxe'
+          ? derived.miningSkillMultiplier
+          : objDef.category === 'flora' || objDef.preferredTool === 'axe'
+            ? derived.forestrySkillMultiplier
+            : 1);
+      const check = evaluateObjectHarvest(
+        targetObj,
+        activeSlot,
+        skillMult,
+        derived.harvestPowerBonus
+      );
       const ox = target.hitX;
       const oy = target.hitY;
-      const objDef = OBJECTS[targetObj.defId];
 
       if (!check.allowed) {
         soundEngine.playTierBlocked();
@@ -504,6 +845,17 @@ export class GameSession {
         this.addCallout(ox, oy - 36, msg, '#fbbf24');
         this.bus.emit('toast', { message: `${objDef.name}: ${msg}`, tone: 'warn' });
         return;
+      }
+
+      if (targetObj.defId === 'storage_chest') {
+        const stored = this.activeRegion.containers[targetObj.uid];
+        if (stored && stored.some((s) => s !== null)) {
+          this.bus.emit('toast', {
+            message: 'Empty Supply Trunk before dismantling it.',
+            tone: 'warn',
+          });
+          return;
+        }
       }
 
       targetObj.hp -= check.damage;
@@ -523,11 +875,40 @@ export class GameSession {
       if (targetObj.hp <= 0) {
         const removeIdx = this.activeRegion.objects.indexOf(targetObj);
         if (removeIdx >= 0) this.activeRegion.objects.splice(removeIdx, 1);
+        if (targetObj.defId === 'storage_chest') {
+          delete this.activeRegion.containers[targetObj.uid];
+        }
         this.hitstopTimer = 0.05;
         this.trauma = Math.min(1, this.trauma + 0.32);
         soundEngine.playBreak();
         this.spawnBurst(ox, oy, 22, 0.92, 0.82, 0.52);
         this.grantLoot(objDef.drops, ox, oy);
+
+        // Bonus yield proc from Craftsmanship + Mining / Forestry mastery
+        if (objDef.drops.length > 0) {
+          const bonusChance =
+            objDef.category === 'geology'
+              ? derived.oreBonusChance
+              : objDef.category === 'flora'
+                ? derived.woodBonusChance
+                : 0;
+          if (bonusChance > 0 && atkRng.next() < bonusChance) {
+            const primaryDrop = objDef.drops[0].itemId;
+            const bonusAdded = addItemToInventory(player.inventory, primaryDrop, 1);
+            if (bonusAdded > 0) {
+              this.world.stats.resourcesGathered += bonusAdded;
+              this.addCallout(ox, oy - 54, `+1 Bonus ${ITEMS[primaryDrop].name}!`, '#fde68a');
+              this.bus.emit('inventoryChanged', { reason: 'bonus_loot' });
+            }
+          }
+        }
+
+        if (objDef.category === 'geology') {
+          const baseXp = objDef.requiredToolTier >= 3 ? 22 : objDef.requiredToolTier >= 2 ? 15 : 10;
+          this.awardProgress(baseXp, 'mining', baseXp + 2, ox, oy);
+        } else if (objDef.category === 'flora') {
+          this.awardProgress(10, 'forestry', 11, ox, oy);
+        }
       }
       return;
     }
@@ -555,6 +936,7 @@ export class GameSession {
         if (tileDef.excavateDrop) {
           this.grantLoot([tileDef.excavateDrop], target.hitX, target.hitY);
         }
+        this.awardProgress(6, 'mining', 6, target.hitX, target.hitY);
       }
     }
   }
@@ -651,7 +1033,14 @@ export class GameSession {
       }
       if (def.interactAction === 'campfire') {
         return {
-          label: '[E] Rest by Campfire (+HP)',
+          label: '[E] Rest by Campfire (+HP · Warmth)',
+          actionType: 'interact_object',
+          object: closestObj,
+        };
+      }
+      if (def.interactAction === 'storage') {
+        return {
+          label: '[E] Open Supply Trunk',
           actionType: 'interact_object',
           object: closestObj,
         };
@@ -734,24 +1123,43 @@ export class GameSession {
         const player = this.world.player;
         player.hp = player.maxHp;
         player.stamina = player.maxStamina;
+        removeStatusEffect(player.rpg, 'spore_poison');
+        removeStatusEffect(player.rpg, 'cavern_chill');
         player.respawnRegionId = this.activeRegion.regionId;
         player.respawnTile = { tx: prompt.object.tx, ty: prompt.object.ty + 2 };
         soundEngine.playCraft();
         this.spawnBurst(player.x, player.y, 18, 0.98, 0.85, 0.45);
         this.bus.emit('toast', {
-          message: `Attuned to ${node.name} Waystone. Health restored.`,
+          message: `Attuned to ${node.name} Waystone. Vitals & statuses restored.`,
           tone: 'success',
         });
+        this.bus.emit('rpgChanged', { reason: 'waystone_rest' });
         this.bus.emit('openWorldMap', {});
         void this.saveNow(true);
       } else if (def.interactAction === 'workbench') {
         this.bus.emit('openCrafting', { nearWorkbench: true });
+      } else if (def.interactAction === 'storage') {
+        const cid = prompt.object.uid;
+        if (!this.activeRegion.containers[cid]) {
+          this.activeRegion.containers[cid] = createEmptyContainer();
+        }
+        this.bus.emit('openStorage', { containerId: cid, title: def.name });
       } else if (def.interactAction === 'campfire') {
-        this.world.player.hp = Math.min(this.world.player.maxHp, this.world.player.hp + 25);
-        this.world.player.stamina = this.world.player.maxStamina;
+        const player = this.world.player;
+        const derived = this.getDerivedStats();
+        const healAmt = Math.round(30 * derived.healingEffectiveness);
+        player.hp = Math.min(player.maxHp, player.hp + healAmt);
+        player.stamina = player.maxStamina;
+        const cured = removeStatusEffect(player.rpg, 'spore_poison');
+        applyOrRefreshStatus(player.rpg, 'hearth_warmth', 12, 'Campfire');
         soundEngine.playCraft();
-        this.spawnBurst(this.world.player.x, this.world.player.y, 14, 1.0, 0.7, 0.3);
-        this.bus.emit('toast', { message: 'Warmed by the campfire (+25 HP).', tone: 'success' });
+        this.spawnBurst(player.x, player.y, 14, 1.0, 0.7, 0.3);
+        this.addCallout(player.x, player.y - 36, `+${healAmt} HP`, '#fde68a');
+        this.bus.emit('toast', {
+          message: `Warmed by the campfire (+${healAmt} HP${cured ? ' · Toxin Cleansed' : ''}).`,
+          tone: 'success',
+        });
+        this.awardProgress(4, 'survival', 5, player.x, player.y);
       }
     }
   }
@@ -778,8 +1186,10 @@ export class GameSession {
       await saveRegionState(this.world.worldId, nextRegion);
     }
 
+    let newlyDiscovered = false;
     if (!targetNode.discovered) {
       targetNode.discovered = true;
+      newlyDiscovered = true;
       this.world.stats.regionsDiscovered = Object.values(this.world.topology).filter(
         (n) => n.discovered
       ).length;
@@ -820,14 +1230,19 @@ export class GameSession {
     this.cameraY = this.world.player.y;
 
     soundEngine.playCraft();
+    if (newlyDiscovered) {
+      this.awardProgress(25, 'survival', 20, this.world.player.x, this.world.player.y);
+    }
     this.bus.emit('regionEntered', {
       regionId: targetNode.id,
       regionName: targetNode.name,
       depthName: depthDef.name,
     });
     this.bus.emit('toast', {
-      message: `Entered ${targetNode.name} · ${depthDef.name}`,
-      tone: 'info',
+      message: newlyDiscovered
+        ? `Discovered ${targetNode.name} · ${depthDef.name} (+25 XP)`
+        : `Entered ${targetNode.name} · ${depthDef.name}`,
+      tone: newlyDiscovered ? 'success' : 'info',
     });
     await saveWorldMetadata(this.world);
   }
@@ -867,7 +1282,8 @@ export class GameSession {
   }
 
   craft(recipeId: string): { ok: boolean; reason?: string } {
-    const res = craftRecipe(this.world.player.inventory, recipeId);
+    const nearWb = this.isNearWorkbench();
+    const res = craftRecipe(this.world.player.inventory, recipeId, nearWb);
     if (res.ok && res.recipe) {
       soundEngine.playCraft();
       const outName = ITEMS[res.recipe.outputItemId].name;
@@ -875,6 +1291,15 @@ export class GameSession {
         message: `Crafted ${res.recipe.outputCount}× ${outName}`,
         tone: 'success',
       });
+      const baseXp = res.recipe.requiresWorkbench ? 24 : 12;
+      this.awardProgress(
+        baseXp,
+        'crafting',
+        baseXp,
+        this.world.player.x,
+        this.world.player.y - 24,
+        true
+      );
       this.bus.emit('inventoryChanged', { reason: 'craft' });
       void this.saveNow(true);
     } else if (res.reason) {
@@ -1050,8 +1475,13 @@ export class GameSession {
 
   respawnPlayer(): void {
     const p = this.world.player;
+    this.syncDerivedStats(false);
     p.hp = p.maxHp;
     p.stamina = p.maxStamina;
+    p.rpg.hunger = Math.max(65, p.rpg.hunger);
+    removeStatusEffect(p.rpg, 'spore_poison');
+    removeStatusEffect(p.rpg, 'hungry');
+    removeStatusEffect(p.rpg, 'cavern_chill');
     this.isGameOver = false;
     this.playerInvulnTimer = 2.0;
     const ts = this.world.configSnapshot.worldGen.tileSizePx;
@@ -1063,6 +1493,7 @@ export class GameSession {
       this.cameraX = p.x;
       this.cameraY = p.y;
     }
+    this.bus.emit('rpgChanged', { reason: 'respawn' });
   }
 
   regenerateActiveRegion(): void {
@@ -1106,7 +1537,7 @@ export class GameSession {
 
     if (cmd === 'help') {
       return {
-        text: 'Commands: help | give <itemId> [count] | heal | time <0..1> | tp <tx> <ty> | region <regionId> | spawn <creatureId> | tile <tileId> | obj <objectId> | seed | save',
+        text: 'Commands: help | give <itemId> [count] | xp <amount> | heal | time <0..1> | tp <tx> <ty> | region <regionId> | spawn <creatureId> | tile <tileId> | obj <objectId> | seed | save',
         level: 'info',
       };
     }
@@ -1119,10 +1550,24 @@ export class GameSession {
       };
     }
 
+    if (cmd === 'xp') {
+      const amount = Math.max(1, Math.min(50000, Number(parts[1] ?? 100) || 100));
+      this.awardProgress(amount, undefined, 0);
+      return {
+        text: `Granted ${amount} Character XP (Level ${this.world.player.rpg.level}).`,
+        level: 'ok',
+      };
+    }
+
     if (cmd === 'heal') {
-      this.world.player.hp = this.world.player.maxHp;
-      this.world.player.stamina = this.world.player.maxStamina;
-      return { text: 'Restored player HP and stamina to 100%.', level: 'ok' };
+      const p = this.world.player;
+      p.hp = p.maxHp;
+      p.stamina = p.maxStamina;
+      p.rpg.hunger = p.rpg.maxHunger;
+      removeStatusEffect(p.rpg, 'spore_poison');
+      removeStatusEffect(p.rpg, 'hungry');
+      this.bus.emit('rpgChanged', { reason: 'console_heal' });
+      return { text: 'Restored player HP, stamina, hunger & statuses to 100%.', level: 'ok' };
     }
 
     if (cmd === 'give') {
@@ -1271,6 +1716,40 @@ export class GameSession {
     if (this.callouts.length > 24) this.callouts.shift();
   }
 
+  private regrowDailyWildFlora(): void {
+    const reg = this.activeRegion;
+    const node = this.getActiveNode();
+    const depthIndex = DEPTH_LAYERS[node.depthLayerId].depthIndex;
+    const floraTypes: Array<'berry_bush' | 'fiber_reeds' | 'glow_mushroom'> =
+      depthIndex === 0 ? ['berry_bush', 'fiber_reeds'] : ['glow_mushroom'];
+    const rng = createRng(reg.regionSeed ^ (this.world.dayCount * 7919));
+    let spawned = 0;
+
+    for (let attempt = 0; attempt < 24 && spawned < 2; attempt++) {
+      const tx = 4 + Math.floor(rng.next() * Math.max(1, reg.width - 8));
+      const ty = 4 + Math.floor(rng.next() * Math.max(1, reg.height - 8));
+      const tile = reg.tiles[ty * reg.width + tx];
+      if (!TILES[tile]?.walkable) continue;
+      if (findObjectAtTile(reg, tx, ty)) continue;
+      const defId = floraTypes[Math.floor(rng.next() * floraTypes.length)];
+      const def = OBJECTS[defId];
+      reg.objects.push({
+        uid: `regrow_${this.world.dayCount}_${tx}_${ty}`,
+        defId,
+        tx,
+        ty,
+        hp: def.maxHp,
+        maxHp: def.maxHp,
+        playerPlaced: false,
+        variant: (tx + ty) & 3,
+      });
+      spawned++;
+    }
+    if (spawned > 0) {
+      this.regionDirty = true;
+    }
+  }
+
   /**
    * Main Simulation Step (clamped dt <= 0.05s, sim-level hitstop, zero-GC particle update)
    */
@@ -1328,6 +1807,7 @@ export class GameSession {
     const cfg = this.world.configSnapshot;
     const ts = cfg.worldGen.tileSizePx;
     const player = this.world.player;
+    const derived = this.syncDerivedStats(false);
 
     if (this.swingCooldown > 0) this.swingCooldown = Math.max(0, this.swingCooldown - simDt);
     if (this.playerInvulnTimer > 0) this.playerInvulnTimer = Math.max(0, this.playerInvulnTimer - simDt);
@@ -1335,12 +1815,18 @@ export class GameSession {
       this.outOfReachToastCooldown = Math.max(0, this.outOfReachToastCooldown - dt);
     }
 
-    // Day/Night clock advance
+    // Day/Night clock advance + daily survival milestone & natural flora regrowth
     this.world.timeOfDay += simDt / cfg.gameplay.dayLengthSeconds;
     if (this.world.timeOfDay >= 1.0) {
       this.world.timeOfDay -= 1.0;
       this.world.dayCount++;
       this.world.stats.daysSurvived = this.world.dayCount;
+      this.regrowDailyWildFlora();
+      this.awardProgress(20, 'survival', 20, player.x, player.y);
+      this.bus.emit('toast', {
+        message: `Day ${this.world.dayCount} dawns · +20 Survival XP`,
+        tone: 'info',
+      });
     }
 
     // Input buffering for attacks/swings (fires at exact buffered click coordinates)
@@ -1381,10 +1867,13 @@ export class GameSession {
       const curTy = Math.max(0, Math.min(this.activeRegion.height - 1, Math.floor(player.y / ts)));
       const tileSpeed = TILES[this.activeRegion.tiles[curTy * this.activeRegion.width + curTx]].speedMultiplier;
 
-      let speed = cfg.gameplay.playerMoveSpeed * tileSpeed;
+      let speed = cfg.gameplay.playerMoveSpeed * tileSpeed * derived.moveSpeedMultiplier;
       if (sprinting) {
         speed *= cfg.gameplay.playerSprintMultiplier;
-        player.stamina = Math.max(0, player.stamina - 16 * simDt);
+        player.stamina = Math.max(
+          0,
+          player.stamina - 16 * derived.sprintDrainMultiplier * simDt
+        );
       }
 
       const radius = 15;
@@ -1407,17 +1896,46 @@ export class GameSession {
       this.playerWalkDist += Math.hypot(player.x - oldX, player.y - oldY);
     }
 
-    // Stamina regen & campfire/waystone warmth heal aura
+    // Stamina regen (attribute + status aware)
     if (!sprinting && this.swingCooldown <= 0.1) {
-      player.stamina = Math.min(player.maxStamina, player.stamina + cfg.gameplay.staminaRegenPerSec * simDt);
+      player.stamina = Math.min(
+        player.maxStamina,
+        player.stamina + derived.staminaRegenPerSec * simDt
+      );
     }
+
+    // Proximity to campfires / waystones / lights & Survival / Status ticks
     const ptx = player.x / ts;
     const pty = player.y / ts;
+    let nearHearth = false;
+    let nearLightOrWarmth = false;
     for (const o of this.activeRegion.objects) {
-      if (OBJECTS[o.defId].healAura && Math.hypot(o.tx + 0.5 - ptx, o.ty + 0.5 - pty) < 3.4) {
-        player.hp = Math.min(player.maxHp, player.hp + 4.5 * simDt);
+      const def = OBJECTS[o.defId];
+      const dist = Math.hypot(o.tx + 0.5 - ptx, o.ty + 0.5 - pty);
+      if (def.healAura && dist < 3.4) {
+        nearHearth = true;
+        nearLightOrWarmth = true;
         break;
       }
+      if ((def.lightRadius ?? 0) > 0 && dist < 4.4) {
+        nearLightOrWarmth = true;
+      }
+    }
+    const activeNode = this.getActiveNode();
+    const isUnderground = DEPTH_LAYERS[activeNode.depthLayerId].depthIndex > 0;
+    const survRes = tickSurvivalAndStatuses(player, derived, {
+      sprinting,
+      nearHearth,
+      nearLightOrWarmth,
+      isUnderground,
+      hasChillImmunity: player.rpg.unlockedPerks.includes('deep_delver'),
+      dt: simDt,
+    });
+    if (survRes.diedFromStatus && !this.isGameOver) {
+      this.isGameOver = true;
+      this.clearInputs();
+      this.bus.emit('playerDefeated', {});
+      return;
     }
 
     // Step Creatures AI (3 distinct policies + attack token pool)
@@ -1454,7 +1972,12 @@ export class GameSession {
         continue;
       }
       if (!pr.fromPlayer && Math.hypot(pr.x - player.x, pr.y - player.y) < 30) {
-        this.applyDamageToPlayer(pr.damage, 'Spore Spitter');
+        const applied = this.applyDamageToPlayer(pr.damage, 'Spore Spitter');
+        if (applied && pr.appliesStatus) {
+          applyOrRefreshStatus(player.rpg, pr.appliesStatus, 6.5, 'Spore Spitter');
+          this.addCallout(player.x, player.y - 54, 'Poisoned!', '#c084fc');
+          this.bus.emit('rpgChanged', { reason: 'status_applied' });
+        }
         this.spawnBurst(pr.x, pr.y, 12, 0.34, 0.96, 0.82);
         this.projectiles.splice(pIdx, 1);
       }
@@ -1472,24 +1995,32 @@ export class GameSession {
     }
   }
 
-  private applyDamageToPlayer(amount: number, source: string): void {
-    if (this.playerInvulnTimer > 0 || this.isGameOver) return;
+  private applyDamageToPlayer(rawAmount: number, source: string): boolean {
+    if (this.playerInvulnTimer > 0 || this.isGameOver) return false;
     const player = this.world.player;
-    player.hp = Math.max(0, player.hp - amount);
+    const derived = this.getDerivedStats();
+    const { damage, absorbed } = calculateIncomingPlayerDamage(rawAmount, derived);
+    player.hp = Math.max(0, player.hp - damage);
     this.playerInvulnTimer = 0.65;
     this.playerHurtFlash = 0.28;
     this.trauma = Math.min(1, this.trauma + 0.48);
     this.hitstopTimer = 0.05;
     soundEngine.playHurt();
     this.spawnBurst(player.x, player.y, 16, 0.92, 0.28, 0.28);
-    this.addCallout(player.x, player.y - 38, `-${amount}`, '#f87171');
-    this.bus.emit('playerDamaged', { amount, source });
+    this.addCallout(
+      player.x,
+      player.y - 38,
+      absorbed > 0 ? `-${damage} (${absorbed} blkd)` : `-${damage}`,
+      '#f87171'
+    );
+    this.bus.emit('playerDamaged', { amount: damage, source });
 
     if (player.hp <= 0) {
       this.isGameOver = true;
       this.clearInputs();
       this.bus.emit('playerDefeated', {});
     }
+    return true;
   }
 
   getHudSnapshot(): HudSnapshot {
@@ -1498,12 +2029,19 @@ export class GameSession {
     const depth = DEPTH_LAYERS[node.depthLayerId];
     const ts = this.world.configSnapshot.worldGen.tileSizePx;
     const player = this.world.player;
+    const activeSlot = player.inventory[player.activeHotbarIndex] ?? null;
+    const derived = computeDerivedStats(player.rpg, activeSlot, this.world.configSnapshot);
+    const tool = getEquippedToolStats(activeSlot);
+    const meleeDamage = Math.max(
+      1,
+      Math.round((tool.combatDamage + derived.meleeDamageBonus) * derived.combatDamageMultiplier)
+    );
 
     return {
       hp: Math.round(player.hp),
-      maxHp: Math.round(player.maxHp),
+      maxHp: Math.round(derived.maxHp),
       stamina: Math.round(player.stamina),
-      maxStamina: Math.round(player.maxStamina),
+      maxStamina: Math.round(derived.maxStamina),
       dayCount: this.world.dayCount,
       timeOfDay: this.world.timeOfDay,
       regionId: node.id,
@@ -1521,6 +2059,29 @@ export class GameSession {
       worldSeed: this.world.worldSeed,
       regionSeed: node.regionSeed,
       creatureCount: this.activeRegion.creatures.length,
+      rpg: {
+        ...player.rpg,
+        attributes: { ...player.rpg.attributes },
+        skills: {
+          mining: { ...player.rpg.skills.mining },
+          forestry: { ...player.rpg.skills.forestry },
+          combat: { ...player.rpg.skills.combat },
+          crafting: { ...player.rpg.skills.crafting },
+          survival: { ...player.rpg.skills.survival },
+        },
+        unlockedPerks: [...player.rpg.unlockedPerks],
+        statusEffects: player.rpg.statusEffects.map((s) => ({ ...s })),
+        equipment: {
+          armor: player.rpg.equipment.armor ? { ...player.rpg.equipment.armor } : null,
+          charm: player.rpg.equipment.charm ? { ...player.rpg.equipment.charm } : null,
+        },
+      },
+      xpToNext: xpRequiredForLevel(player.rpg.level),
+      armor: derived.armor,
+      critChance: derived.critChance,
+      meleeDamage,
+      moveSpeedMultiplier: derived.moveSpeedMultiplier,
+      attackSpeedMultiplier: derived.attackSpeedMultiplier,
     };
   }
 }

@@ -73,23 +73,53 @@ int fetchTileLayer(ivec2 coord) {
   return int(texelFetch(uTileGrid, clamped, 0).r * 255.0 + 0.5);
 }
 
-vec3 sampleTileLayer(int layer, vec2 tileCoord, vec2 dTileDx, vec2 dTileDy) {
-  vec2 uv = fract(tileCoord);
-  bool isWater = abs(float(layer) - uWaterLayerIndex) < 0.25;
+vec3 sampleWaterLayer(int layer, vec2 tileCoord, vec2 dTileDx, vec2 dTileDy) {
+  // Continuous world-space fBM flow warp (non-periodic; zero grid or dot patterns)
+  vec2 flowDrift = vec2(uTimeSec * 0.022, uTimeSec * 0.007);
+  vec2 warpUv = tileCoord * 0.72 + vec2(-uTimeSec * 0.065, uTimeSec * 0.04);
+  vec2 warp = vec2(
+    fbm2(warpUv) - 0.5,
+    fbm2(warpUv + vec2(11.7, 5.3)) - 0.5
+  );
 
-  if (isWater) {
-    float waveX = sin(vWorldPos.y * 0.032 + uTimeSec * 2.1) * 0.025;
-    float waveY = cos(vWorldPos.x * 0.028 + uTimeSec * 1.7) * 0.02;
-    uv = fract(uv + vec2(waveX + uTimeSec * 0.035, waveY));
-  }
+  // Primary riverbed & water texture at slightly larger world scale to break 1-tile repetition
+  float sA = 0.66;
+  vec2 uvA = fract(tileCoord * sA + flowDrift + warp * 0.055);
+  vec3 colA = textureGrad(uTileAtlas, vec3(uvA, float(layer)), dTileDx * sA, dTileDy * sA).rgb;
 
-  vec3 col = textureGrad(uTileAtlas, vec3(uv, float(layer)), dTileDx, dTileDy).rgb;
+  // Rotated counter-drifting secondary sample for subtle organic surface movement without blurring pebbles
+  mat2 rotB = mat2(0.883, -0.469, 0.469, 0.883);
+  float sB = 0.52;
+  vec2 coordB = rotB * (tileCoord * sB);
+  vec2 uvB = fract(coordB + vec2(-uTimeSec * 0.013, uTimeSec * 0.017) - warp * 0.048);
+  vec2 dBx = rotB * (dTileDx * sB);
+  vec2 dBy = rotB * (dTileDy * sB);
+  vec3 colB = textureGrad(uTileAtlas, vec3(uvB, float(layer)), dBx, dBy).rgb;
 
-  if (isWater) {
-    float caustic = sin(vWorldPos.x * 0.045 + uTimeSec * 2.4) * cos(vWorldPos.y * 0.045 - uTimeSec * 1.9);
-    col += vec3(0.08, 0.14, 0.16) * smoothstep(0.45, 0.95, caustic);
-  }
+  float blendW = 0.24 + 0.12 * (fbm2(tileCoord * 0.52 + vec2(4.2, -uTimeSec * 0.045)) - 0.5);
+  vec3 col = mix(colA, colB, clamp(blendW, 0.16, 0.34));
+
+  // Subtle depth tint variation across broad stream pools (soft organic patches, never periodic)
+  float poolDepth = fbm2(tileCoord * 0.38 + vec2(-2.4, 7.1));
+  col *= mix(vec3(0.92, 0.96, 0.99), vec3(1.04, 1.03, 1.0), poolDepth);
+
+  // Delicate non-periodic sunlit current ribbons along zero-crossings of two warped noise fields
+  vec2 glintCoord = tileCoord * vec2(1.05, 1.85) + vec2(-uTimeSec * 0.13, uTimeSec * 0.035);
+  float g1 = fbm2(glintCoord + warp * 1.15);
+  float g2 = fbm2(glintCoord * 1.35 - warp * 0.85 + vec2(6.4, -uTimeSec * 0.1));
+  float ribbon = 1.0 - smoothstep(0.0, 0.068, abs(g1 - g2));
+  float sunMask = smoothstep(0.46, 0.74, g1) * smoothstep(0.36, 0.68, fbm2(tileCoord * 0.85 + vec2(-3.1, uTimeSec * 0.055)));
+  col += vec3(0.055, 0.095, 0.105) * ribbon * sunMask;
+
   return col;
+}
+
+vec3 sampleTileLayer(int layer, vec2 tileCoord, vec2 dTileDx, vec2 dTileDy) {
+  if (abs(float(layer) - uWaterLayerIndex) < 0.25) {
+    return sampleWaterLayer(layer, tileCoord, dTileDx, dTileDy);
+  }
+  vec2 uv = fract(tileCoord);
+  return textureGrad(uTileAtlas, vec3(uv, float(layer)), dTileDx, dTileDy).rgb;
 }
 
 void main() {
@@ -246,13 +276,17 @@ void main() {
   waterFinalW /= max(wSum, 0.0001);
   archFinalW /= max(wSum, 0.0001);
 
-  // Damp shoreline darkening & gentle animated foam shimmer right on curving river banks
+  // Damp shoreline darkening, subtle shallow-water tint & organically broken lapping foam
   if (waterSpatialW > 0.01 && waterSpatialW < 0.99) {
     float wetBand = smoothstep(0.04, 0.55, waterSpatialW) * (1.0 - smoothstep(0.42, 0.62, waterFinalW));
-    col *= (1.0 - wetBand * 0.17);
-    float shoreLine = exp(-pow((waterFinalW - 0.48) * 7.5, 2.0));
-    float ripple = 0.58 + 0.42 * sin(vWorldPos.x * 0.06 + vWorldPos.y * 0.05 - uTimeSec * 2.6 + contourNoise * 6.0);
-    col = mix(col, vec3(0.76, 0.89, 0.91), shoreLine * ripple * 0.34);
+    col *= (1.0 - wetBand * 0.19);
+    float shallowBand = smoothstep(0.48, 0.72, waterFinalW) * (1.0 - smoothstep(0.76, 0.98, waterFinalW));
+    col = mix(col, col * vec3(1.06, 1.07, 1.03), shallowBand * 0.45);
+    float shoreLine = exp(-pow((waterFinalW - 0.50) * 8.5, 2.0));
+    float foamNoise = fbm2(tileCoord * 3.1 + vec2(-uTimeSec * 0.14, uTimeSec * 0.09) + contourNoise * 1.4);
+    float lap = 0.62 + 0.38 * sin(uTimeSec * 2.1 + foamNoise * 9.0 + contourNoise * 4.5);
+    float foamMask = smoothstep(0.36, 0.76, foamNoise * lap);
+    col = mix(col, vec3(0.78, 0.88, 0.89), shoreLine * foamMask * 0.26);
   }
 
   // Subtle grounded rim contact bevel where crafted decks/masonry meet natural soil

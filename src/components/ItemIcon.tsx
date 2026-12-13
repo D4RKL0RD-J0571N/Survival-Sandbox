@@ -75,7 +75,7 @@ export function ItemIcon({ itemId, className = 'w-7 h-7' }: ItemIconProps) {
     );
   }
 
-  if (itemId === 'stone_spear') {
+  if (itemId === 'stone_spear' || itemId === 'iron_spear') {
     return (
       <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
         <path d="M4 20 L16 8" stroke="#21160d" strokeWidth="3.8" strokeLinecap="round" />
@@ -88,6 +88,54 @@ export function ItemIcon({ itemId, className = 'w-7 h-7' }: ItemIconProps) {
           strokeLinejoin="round"
         />
         <path d="M15.8 6.2 L19.4 4.6" stroke={accent} strokeWidth="1" />
+      </svg>
+    );
+  }
+
+  if (itemId === 'copper_blade') {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+        <path d="M5 19 L9.5 14.5" stroke="#472814" strokeWidth="3" strokeLinecap="round" />
+        <path d="M7.5 12.5 L11.5 16.5" stroke="#d9a24a" strokeWidth="2.4" strokeLinecap="round" />
+        <path
+          d="M9.5 14.5 L19 4 L20 5 L11.5 16.5 Z"
+          fill={primary}
+          stroke="#21120a"
+          strokeWidth="1.3"
+          strokeLinejoin="round"
+        />
+        <path d="M11 13.5 L18.5 5" stroke={accent} strokeWidth="1" />
+      </svg>
+    );
+  }
+
+  if (itemId === 'fiber_tunic' || itemId === 'copper_cuirass' || itemId === 'iron_mail') {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+        <path
+          d="M7 5 L10 4 L12 6 L14 4 L17 5 L20 9 L17.5 11.5 L16.5 10.5 L16.5 20 L7.5 20 L7.5 10.5 L6.5 11.5 L4 9 Z"
+          fill={primary}
+          stroke="#181b1d"
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+        />
+        <path d="M12 6 V20 M8.5 12 H15.5" stroke={accent} strokeWidth="1.3" opacity="0.85" />
+      </svg>
+    );
+  }
+
+  if (itemId === 'lumen_charm') {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+        <circle cx="12" cy="7" r="2.2" fill="none" stroke="#e0a84c" strokeWidth="1.5" />
+        <polygon
+          points="12,8 17.5,13.5 12,20 6.5,13.5"
+          fill={primary}
+          stroke="#132d33"
+          strokeWidth="1.4"
+          strokeLinejoin="round"
+        />
+        <polygon points="12,10 15,13.5 12,17.8 9,13.5" fill={accent} opacity="0.82" />
       </svg>
     );
   }
@@ -169,6 +217,16 @@ export function ItemIcon({ itemId, className = 'w-7 h-7' }: ItemIconProps) {
       <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
         <polygon points="12,3 17,11 14.5,20 9.5,20 7,11" fill={primary} stroke="#10323a" strokeWidth="1.5" strokeLinejoin="round" />
         <polygon points="12,4.5 14.5,11 12,18.5 9.5,11" fill={accent} opacity="0.7" />
+      </svg>
+    );
+  }
+
+  if (itemId === 'storage_chest_kit') {
+    return (
+      <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+        <rect x="3.5" y="7" width="17" height="12" rx="2" fill={primary} stroke="#1d140c" strokeWidth="1.5" />
+        <path d="M3.5 11.5 H20.5 M7 7 V19 M17 7 V19" stroke={accent} strokeWidth="1.3" />
+        <rect x="10.5" y="10" width="3" height="3" rx="0.5" fill="#fde68a" stroke="#1d140c" strokeWidth="0.9" />
       </svg>
     );
   }

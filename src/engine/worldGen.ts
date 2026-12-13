@@ -584,6 +584,19 @@ export function generateRegion(
     occupied.delete(spawnKey);
   }
 
+  // Initialize container inventories (stock starter camp Supply Trunk in surf_0_0)
+  const containers: RegionRuntimeState['containers'] = {};
+  if (node.id === 'surf_0_0') {
+    const starterChest = objects.find((o) => o.defId === 'storage_chest');
+    if (starterChest) {
+      const chestSlots: RegionRuntimeState['containers'][string] = new Array(16).fill(null);
+      chestSlots[0] = { itemId: 'field_ration', count: 2 };
+      chestSlots[1] = { itemId: 'torch_item', count: 4 };
+      chestSlots[2] = { itemId: 'plant_fiber', count: 4 };
+      containers[starterChest.uid] = chestSlots;
+    }
+  }
+
   return {
     regionId: node.id,
     regionSeed: node.regionSeed,
@@ -592,6 +605,7 @@ export function generateRegion(
     tiles,
     objects,
     creatures,
+    containers,
     spawnPoint,
     landmarksPlaced,
     modifiedByPlayer: false,

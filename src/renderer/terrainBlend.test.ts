@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TILE_ID_LIST, TILES } from '../data/definitions';
 import type { TileId } from '../data/types';
+import { TILE_FS } from '../shaders/tileShader';
 import {
   buildTileBlendUniformArray,
   computeDualGridCornerWeights,
@@ -109,3 +110,14 @@ test('organic tiles round outer corners while crafted timber decks stay crisp an
   const deckBg = deck.find((e) => e.layer === 3)!.weight;
   assert.ok(deckCorner > deckBg, `Expected timber deck corner to stay crisp: ${deckCorner} > ${deckBg}`);
 });
+
+test('water fragment shader uses non-periodic fBM flow sampling without axis-aligned sin*cos dot grid', () => {
+  assert.ok(TILE_FS.includes('sampleWaterLayer'), 'Expected dedicated sampleWaterLayer helper in TILE_FS');
+  assert.ok(TILE_FS.includes('fbm2('), 'Expected continuous fBM warping for organic water motion');
+  assert.equal(
+    /sin\s*\([^)]*vWorldPos\.x[^)]*\)\s*\*\s*cos\s*\([^)]*vWorldPos\.y[^)]*\)/.test(TILE_FS),
+    false,
+    'Water shader must not use periodic sin(x)*cos(y) caustic dot grids'
+  );
+});
+

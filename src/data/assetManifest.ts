@@ -252,6 +252,7 @@ export const OBJECT_IMAGE_PATHS: Partial<Record<ObjectDefId, string>> = {
   campfire: '/src/assets/images/props/campfire.png',
   standing_torch: '/src/assets/images/props/standing_torch.png',
   workbench: '/src/assets/images/props/workbench.png',
+  storage_chest: '/src/assets/images/props/storage_chest.png',
   waystone_shrine: '/src/assets/images/props/waystone_shrine.png',
   cavern_entrance: '/src/assets/images/props/cavern_entrance.png',
   cavern_exit_stairs: '/src/assets/images/props/cavern_entrance.png',

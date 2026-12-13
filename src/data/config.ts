@@ -2,7 +2,7 @@ import { ASSET_MANIFEST } from './assetManifest';
 import { BIOMES, CREATURES, DEPTH_LAYERS, ITEMS, LANDMARKS, OBJECTS, RECIPES, TILES } from './definitions';
 import type { AppConfig, ValidationIssue } from './types';
 
-export const SAVE_SCHEMA_VERSION = 1;
+export const SAVE_SCHEMA_VERSION = 2;
 
 export function createDefaultConfig(): AppConfig {
   return {

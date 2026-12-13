@@ -6,14 +6,19 @@ import type { CreatureInstance, PlacedObjectInstance } from '../data/types';
 import {
   addItemToInventory,
   canCraftRecipe,
+  consumeItemAtSlot,
   countItemInInventory,
   craftRecipe,
   createInitialInventory,
+  createInitialPlayer,
+  equipInventorySlot,
   evaluateObjectHarvest,
+  findFirstConsumableSlot,
   getObjectWorldCollider,
   isProjectileBlockedByWorld,
   resolveCircleWorldCollision,
   stepCreaturesAI,
+  swapInventorySlots,
 } from './simulation';
 import { createWorldTopology, expandWorldTopology, generateRegion } from './worldGen';
 
@@ -199,5 +204,89 @@ test('sub-tile footprint collisions allow walking through tree canopy air while 
   assert.equal(boulderCol.shape, 'circle');
   if (boulderCol.shape !== 'circle') throw new Error('Expected circle collider on limestone_boulder');
   assert.equal(isProjectileBlockedByWorld(region, boulderCol.cx, boulderCol.cy, ts), true);
+});
+
+test('swapInventorySlots swaps distinct items, moves into empty slots, and merges partial stacks', () => {
+  const inv = createInitialInventory();
+  const res1 = swapInventorySlots(inv, 0, 1);
+  assert.equal(res1.changed, true);
+  assert.equal(res1.action, 'swap');
+  assert.equal(inv[0]?.itemId, 'timber_axe');
+  assert.equal(inv[1]?.itemId, 'wood_pickaxe');
+
+  const res2 = swapInventorySlots(inv, 1, 10);
+  assert.equal(res2.changed, true);
+  assert.equal(inv[1], null);
+  assert.equal(inv[10]?.itemId, 'wood_pickaxe');
+
+  inv[11] = { itemId: 'wild_berry', count: 35 };
+  inv[12] = { itemId: 'wild_berry', count: 10 };
+  const res3 = swapInventorySlots(inv, 12, 11);
+  assert.equal(res3.changed, true);
+  assert.equal(res3.action, 'merge');
+  assert.equal(inv[11]?.count, 40);
+  assert.equal(inv[12]?.count, 5);
+
+  inv[13] = { itemId: 'wild_berry', count: 3 };
+  const res4 = swapInventorySlots(inv, 13, 12);
+  assert.equal(res4.action, 'merge');
+  assert.equal(inv[12]?.count, 8);
+  assert.equal(inv[13], null);
+});
+
+test('equipInventorySlot selects hotbar slots directly and promotes reserve satchel items onto hotbar', () => {
+  const inv = createInitialInventory();
+  inv[9] = { itemId: 'stone_spear', count: 1 };
+
+  const eqEmpty = equipInventorySlot(inv, 9, 0);
+  assert.equal(eqEmpty.moved, true);
+  assert.equal(eqEmpty.activeHotbarIndex, 7);
+  assert.equal(inv[7]?.itemId, 'stone_spear');
+  assert.equal(inv[9], null);
+
+  inv[12] = { itemId: 'iron_pickaxe', count: 1 };
+  const eqFull = equipInventorySlot(inv, 12, 0);
+  assert.equal(eqFull.moved, true);
+  assert.equal(eqFull.activeHotbarIndex, 0);
+  assert.equal(inv[0]?.itemId, 'iron_pickaxe');
+  assert.equal(inv[12]?.itemId, 'wood_pickaxe');
+
+  const eqDirect = equipInventorySlot(inv, 1, 0);
+  assert.equal(eqDirect.moved, false);
+  assert.equal(eqDirect.activeHotbarIndex, 1);
+});
+
+test('consumeItemAtSlot restores HP and Stamina from exact slot and refuses waste when full', () => {
+  const cfg = createDefaultConfig();
+  const player = createInitialPlayer('surf_0_0', { tx: 10, ty: 10 }, cfg);
+  player.inventory[10] = { itemId: 'wild_berry', count: 2 };
+  assert.equal(findFirstConsumableSlot(player.inventory), 3);
+
+  const fullRes = consumeItemAtSlot(player, 3);
+  assert.equal(fullRes.consumed, false);
+  assert.equal(fullRes.reason, 'full');
+  assert.equal(player.inventory[3]?.count, 4);
+  assert.equal(player.inventory[10]?.count, 2);
+
+  const toolRes = consumeItemAtSlot(player, 0);
+  assert.equal(toolRes.consumed, false);
+  assert.equal(toolRes.reason, 'not_consumable');
+
+  player.hp = 70;
+  player.stamina = 60;
+  const eatRes = consumeItemAtSlot(player, 10);
+  assert.equal(eatRes.consumed, true);
+  assert.equal(eatRes.hpRestored, 18);
+  assert.equal(eatRes.staminaRestored, 25);
+  assert.equal(player.hp, 88);
+  assert.equal(player.stamina, 85);
+  assert.equal(player.inventory[10]?.count, 1);
+  assert.equal(player.inventory[3]?.count, 4);
+
+  const eatLast = consumeItemAtSlot(player, 10);
+  assert.equal(eatLast.consumed, true);
+  assert.equal(player.inventory[10], null);
+  assert.equal(player.hp, 100);
+  assert.equal(player.stamina, 100);
 });
 

@@ -24,7 +24,7 @@
     "preview": "vite preview --port=3000 --host=0.0.0.0",
     "clean": "rm -rf dist release server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/data/liveOverrides.test.ts src/data/uiFoundation.test.ts src/engine/simulation.test.ts src/engine/targeting.test.ts src/renderer/terrainBlend.test.ts",
+    "test": "tsx --test src/data/liveOverrides.test.ts src/data/uiFoundation.test.ts src/engine/simulation.test.ts src/engine/targeting.test.ts src/engine/rpg.test.ts src/renderer/terrainBlend.test.ts",
     "check": "npm run lint && npm run test && npm run build",
     "release:verify": "node scripts/verify-release.mjs",
     "desktop:start": "electron .",

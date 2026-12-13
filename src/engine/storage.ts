@@ -1,6 +1,7 @@
 import { SAVE_SCHEMA_VERSION } from '../data/config';
 import type { ContentOverridePack } from '../data/liveOverrides';
 import type { RegionRuntimeState, WorldSaveData } from '../data/types';
+import { migrateRegionState, migrateWorldSaveData } from './migration';
 
 /**
  * Versioned IndexedDB Persistence Layer for Stratawild
@@ -143,8 +144,8 @@ export async function loadRegionState(
       req.onerror = () => reject(req.error);
     });
     db.close();
-    if (!result || result.schemaVersion !== SAVE_SCHEMA_VERSION) return null;
-    return result.state;
+    if (!result) return null;
+    return migrateRegionState(result.state, result.schemaVersion);
   } catch {
     return null;
   }
@@ -161,7 +162,8 @@ export async function listSavedWorlds(): Promise<WorldSaveData[]> {
     });
     db.close();
     return all
-      .filter((w) => w && w.schemaVersion === SAVE_SCHEMA_VERSION)
+      .map((w) => migrateWorldSaveData(w))
+      .filter((w): w is WorldSaveData => Boolean(w))
       .sort((a, b) => b.updatedAt - a.updatedAt);
   } catch {
     return [];

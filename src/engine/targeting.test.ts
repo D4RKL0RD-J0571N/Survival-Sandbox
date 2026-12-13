@@ -17,6 +17,7 @@ function makeTestRegion(): RegionRuntimeState {
     width,
     height,
     tiles,
+    containers: {},
     objects: [
       {
         uid: 'pine_1',

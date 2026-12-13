@@ -116,7 +116,16 @@ export function GameCanvas({
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.button !== 0 || pausedRef.current) return;
+      if (pausedRef.current) return;
+      if (e.button === 2) {
+        e.preventDefault();
+        if (!session.editor.enabled) {
+          session.quickConsume();
+          onHudTickRef.current(session.getHudSnapshot());
+        }
+        return;
+      }
+      if (e.button !== 0) return;
       const worldPt = updateHover(e.clientX, e.clientY);
       session.pointerDown = true;
       if (session.editor.enabled) {
@@ -124,6 +133,10 @@ export function GameCanvas({
       }
       session.triggerPrimaryAction(worldPt.x, worldPt.y);
       onHudTickRef.current(session.getHudSnapshot());
+    };
+
+    const onContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
     };
 
     const onPointerMove = (e: PointerEvent) => {
@@ -157,6 +170,7 @@ export function GameCanvas({
     };
 
     glCanvas.addEventListener('pointerdown', onPointerDown);
+    glCanvas.addEventListener('contextmenu', onContextMenu);
     glCanvas.addEventListener('pointerleave', onPointerLeave);
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
@@ -214,6 +228,7 @@ export function GameCanvas({
       cancelAnimationFrame(rafId);
       ro.disconnect();
       glCanvas.removeEventListener('pointerdown', onPointerDown);
+      glCanvas.removeEventListener('contextmenu', onContextMenu);
       glCanvas.removeEventListener('pointerleave', onPointerLeave);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);

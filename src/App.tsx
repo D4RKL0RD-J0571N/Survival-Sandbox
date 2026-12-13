@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { CharacterModal } from './components/CharacterModal';
 import { CraftingModal } from './components/CraftingModal';
 import { DevWorkbench } from './components/DevWorkbench';
 import { GameCanvas } from './components/GameCanvas';
@@ -6,6 +7,7 @@ import { GameHUD } from './components/GameHUD';
 import { OptionsModal } from './components/OptionsModal';
 import { OfflineIndicator } from './components/PWAInstallButton';
 import { StatusModal } from './components/StatusModal';
+import { StorageModal } from './components/StorageModal';
 import { TitleScreen } from './components/TitleScreen';
 import { WorldMapModal } from './components/WorldMapModal';
 import { importOverridePack } from './data/liveOverrides';
@@ -29,6 +31,10 @@ export default function App() {
   const [options, setOptions] = useState<UserOptions>(() => loadUserOptions());
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [craftingOpen, setCraftingOpen] = useState(false);
+  const [characterOpen, setCharacterOpen] = useState(false);
+  const [activeStorage, setActiveStorage] = useState<{ containerId: string; title: string } | null>(
+    null
+  );
   const [worldMapOpen, setWorldMapOpen] = useState(false);
   const [devOpen, setDevOpen] = useState(false);
   const [isSoftwareWebGL, setIsSoftwareWebGL] = useState(false);
@@ -97,6 +103,8 @@ export default function App() {
       setSession(nextSession);
       setHud(nextSession.getHudSnapshot());
       setCraftingOpen(false);
+      setCharacterOpen(false);
+      setActiveStorage(null);
       setWorldMapOpen(false);
       setOptionsOpen(false);
       setDevOpen(false);
@@ -158,21 +166,49 @@ export default function App() {
     const unsubs = [
       session.bus.on('toast', ({ message, tone }) => showToast(message, tone ?? 'info')),
       session.bus.on('inventoryChanged', () => setHud(session.getHudSnapshot())),
-      session.bus.on('regionEntered', () => setHud(session.getHudSnapshot())),
+      session.bus.on('rpgChanged', () => setHud(session.getHudSnapshot())),
+      session.bus.on('regionEntered', () => {
+        setActiveStorage(null);
+        setHud(session.getHudSnapshot());
+      }),
       session.bus.on('worldChanged', () => setHud(session.getHudSnapshot())),
       session.bus.on('openCrafting', () => {
         session.clearInputs();
+        setCharacterOpen(false);
+        setActiveStorage(null);
         setWorldMapOpen(false);
         setOptionsOpen(false);
         setCraftingOpen(true);
       }),
+      session.bus.on('openCharacter', () => {
+        session.clearInputs();
+        setCraftingOpen(false);
+        setActiveStorage(null);
+        setWorldMapOpen(false);
+        setOptionsOpen(false);
+        setCharacterOpen(true);
+      }),
+      session.bus.on('openStorage', ({ containerId, title }) => {
+        session.clearInputs();
+        setCraftingOpen(false);
+        setCharacterOpen(false);
+        setWorldMapOpen(false);
+        setOptionsOpen(false);
+        setActiveStorage({ containerId, title });
+      }),
       session.bus.on('openWorldMap', () => {
         session.clearInputs();
         setCraftingOpen(false);
+        setCharacterOpen(false);
+        setActiveStorage(null);
         setOptionsOpen(false);
         setWorldMapOpen(true);
       }),
       session.bus.on('playerDefeated', () => {
+        setCraftingOpen(false);
+        setCharacterOpen(false);
+        setActiveStorage(null);
+        setWorldMapOpen(false);
         setFrozenStats({ ...session.world.stats });
         setTimeout(() => {
           document.body.dataset.state = 'gameover';
@@ -220,6 +256,14 @@ export default function App() {
           setOptionsOpen(false);
           return;
         }
+        if (activeStorage) {
+          setActiveStorage(null);
+          return;
+        }
+        if (characterOpen) {
+          setCharacterOpen(false);
+          return;
+        }
         if (craftingOpen) {
           setCraftingOpen(false);
           return;
@@ -260,9 +304,22 @@ export default function App() {
         return;
       }
 
-      if (e.code === 'KeyC' || e.code === 'Tab') {
+      if (e.code === 'KeyK') {
         e.preventDefault();
         session.clearInputs();
+        setCraftingOpen(false);
+        setActiveStorage(null);
+        setWorldMapOpen(false);
+        setOptionsOpen(false);
+        setCharacterOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.code === 'KeyC' || e.code === 'KeyI' || e.code === 'Tab') {
+        e.preventDefault();
+        session.clearInputs();
+        setCharacterOpen(false);
+        setActiveStorage(null);
         setWorldMapOpen(false);
         setOptionsOpen(false);
         setCraftingOpen((prev) => !prev);
@@ -273,6 +330,8 @@ export default function App() {
         e.preventDefault();
         session.clearInputs();
         setCraftingOpen(false);
+        setCharacterOpen(false);
+        setActiveStorage(null);
         setOptionsOpen(false);
         setWorldMapOpen((prev) => !prev);
         return;
@@ -284,7 +343,7 @@ export default function App() {
         return;
       }
 
-      if (craftingOpen || worldMapOpen || optionsOpen) return;
+      if (craftingOpen || characterOpen || activeStorage || worldMapOpen || optionsOpen) return;
 
       // Hotbar keys 1-8
       if (e.key >= '1' && e.key <= '8') {
@@ -296,6 +355,14 @@ export default function App() {
       if (e.code === 'KeyE' && !e.repeat) {
         e.preventDefault();
         void session.interact();
+        return;
+      }
+
+      // Quick-consume [F] (edge-triggered)
+      if (e.code === 'KeyF' && !e.repeat) {
+        e.preventDefault();
+        session.quickConsume();
+        setHud(session.getHudSnapshot());
         return;
       }
 
@@ -334,7 +401,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [session, shellState, craftingOpen, worldMapOpen, optionsOpen]);
+  }, [session, shellState, craftingOpen, characterOpen, activeStorage, worldMapOpen, optionsOpen]);
 
   const handleReturnTitle = useCallback(async () => {
     if (session) {
@@ -345,6 +412,8 @@ export default function App() {
     setSession(null);
     setHud(null);
     setCraftingOpen(false);
+    setCharacterOpen(false);
+    setActiveStorage(null);
     setWorldMapOpen(false);
     setOptionsOpen(false);
     setDevOpen(false);
@@ -352,7 +421,13 @@ export default function App() {
     setShellState('title');
   }, [session, refreshSavedWorlds]);
 
-  const isSimPaused = shellState !== 'playing' || craftingOpen || worldMapOpen || optionsOpen;
+  const isSimPaused =
+    shellState !== 'playing' ||
+    craftingOpen ||
+    characterOpen ||
+    Boolean(activeStorage) ||
+    worldMapOpen ||
+    optionsOpen;
 
   if (shellState === 'title' || !session || !hud) {
     return (
@@ -399,21 +474,43 @@ export default function App() {
         devOpen={devOpen}
         toast={toast}
         onSelectHotbar={(idx) => session.setHotbarIndex(idx)}
+        onSwapSlots={(fromIdx, toIdx) => {
+          session.swapSlots(fromIdx, toIdx);
+          setHud(session.getHudSnapshot());
+        }}
+        onConsumeSlot={(idx) => {
+          session.consumeSlot(idx);
+          setHud(session.getHudSnapshot());
+        }}
         onOpenCrafting={() => {
           session.clearInputs();
+          setCharacterOpen(false);
+          setActiveStorage(null);
           setWorldMapOpen(false);
           setOptionsOpen(false);
           setCraftingOpen(true);
         }}
+        onOpenCharacter={() => {
+          session.clearInputs();
+          setCraftingOpen(false);
+          setActiveStorage(null);
+          setWorldMapOpen(false);
+          setOptionsOpen(false);
+          setCharacterOpen(true);
+        }}
         onOpenWorldMap={() => {
           session.clearInputs();
           setCraftingOpen(false);
+          setCharacterOpen(false);
+          setActiveStorage(null);
           setOptionsOpen(false);
           setWorldMapOpen(true);
         }}
         onOpenOptions={() => {
           session.clearInputs();
           setCraftingOpen(false);
+          setCharacterOpen(false);
+          setActiveStorage(null);
           setWorldMapOpen(false);
           setOptionsOpen(true);
         }}
@@ -429,6 +526,30 @@ export default function App() {
         onTriggerInteract={() => void session.interact()}
       />
 
+      {/* Character Progression, Skills, Perks & Equipped Gear Modal */}
+      {characterOpen && (
+        <CharacterModal
+          hud={hud}
+          onSpendAttribute={(attrId) => {
+            session.spendAttributePoint(attrId);
+            setHud(session.getHudSnapshot());
+          }}
+          onSpendPerk={(perkId) => {
+            session.spendPerkPoint(perkId);
+            setHud(session.getHudSnapshot());
+          }}
+          onEquipGearSlot={(slotIdx) => {
+            session.equipArmorOrCharm(slotIdx);
+            setHud(session.getHudSnapshot());
+          }}
+          onUnequipGear={(slotType) => {
+            session.unequipArmorOrCharm(slotType);
+            setHud(session.getHudSnapshot());
+          }}
+          onClose={() => setCharacterOpen(false)}
+        />
+      )}
+
       {/* Crafting & Inventory Modal */}
       {craftingOpen && (
         <CraftingModal
@@ -437,8 +558,46 @@ export default function App() {
             session.craft(recipeId);
             setHud(session.getHudSnapshot());
           }}
-          onSelectSlot={(idx) => session.setHotbarIndex(idx)}
+          onSwapSlots={(fromIdx, toIdx) => {
+            session.swapSlots(fromIdx, toIdx);
+            setHud(session.getHudSnapshot());
+          }}
+          onEquipSlot={(slotIdx) => {
+            const activeIdx = session.equipSlot(slotIdx);
+            setHud(session.getHudSnapshot());
+            return activeIdx;
+          }}
+          onEquipGearSlot={(slotIdx) => {
+            session.equipArmorOrCharm(slotIdx);
+            setHud(session.getHudSnapshot());
+          }}
+          onConsumeSlot={(slotIdx) => {
+            const consumed = session.consumeSlot(slotIdx);
+            setHud(session.getHudSnapshot());
+            return consumed;
+          }}
           onClose={() => setCraftingOpen(false)}
+        />
+      )}
+
+      {/* Supply Trunk Storage Modal */}
+      {activeStorage && (
+        <StorageModal
+          title={activeStorage.title}
+          containerId={activeStorage.containerId}
+          hud={hud}
+          chestSlots={session.getContainerSlots(activeStorage.containerId).map((s) =>
+            s ? { ...s } : null
+          )}
+          onTransfer={(source, slotIdx) => {
+            session.transferContainerSlot(activeStorage.containerId, source, slotIdx);
+            setHud(session.getHudSnapshot());
+          }}
+          onSwapChestSlots={(fromIdx, toIdx) => {
+            session.swapContainerSlot(activeStorage.containerId, fromIdx, toIdx);
+            setHud(session.getHudSnapshot());
+          }}
+          onClose={() => setActiveStorage(null)}
         />
       )}
 

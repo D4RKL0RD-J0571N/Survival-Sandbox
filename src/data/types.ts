@@ -53,6 +53,7 @@ export type ObjectDefId =
   | 'campfire'
   | 'standing_torch'
   | 'workbench'
+  | 'storage_chest'
   | 'waystone_shrine'
   | 'cavern_entrance'
   | 'cavern_exit_stairs'
@@ -74,21 +75,58 @@ export type ItemId =
   | 'iron_pickaxe'
   | 'timber_axe'
   | 'stone_spear'
+  | 'copper_blade'
+  | 'iron_spear'
+  | 'fiber_tunic'
+  | 'copper_cuirass'
+  | 'iron_mail'
+  | 'lumen_charm'
   | 'torch_item'
   | 'campfire_kit'
   | 'timber_wall_kit'
   | 'stone_wall_kit'
   | 'timber_floor_kit'
   | 'workbench_kit'
+  | 'storage_chest_kit'
   | 'field_ration';
 
-export type ToolCategory = 'hand' | 'pickaxe' | 'axe' | 'weapon' | 'placeable' | 'consumable' | 'material';
+export type ToolCategory =
+  | 'hand'
+  | 'pickaxe'
+  | 'axe'
+  | 'weapon'
+  | 'armor'
+  | 'charm'
+  | 'placeable'
+  | 'consumable'
+  | 'material';
 
 export type CreatureDefId = 'cave_skitterer' | 'spore_spitter' | 'stone_charger';
 
 export type CreatureBehaviorPolicy = 'chaser' | 'ranged_kiter' | 'los_charger';
 
 export type Direction = 'north' | 'south' | 'east' | 'west';
+
+export type AttributeId = 'might' | 'agility' | 'endurance' | 'craftsmanship';
+
+export type SkillId = 'mining' | 'forestry' | 'combat' | 'crafting' | 'survival';
+
+export type PerkId =
+  | 'prospector_eye'
+  | 'lumberjack_cadence'
+  | 'iron_skin'
+  | 'keen_edge'
+  | 'fleet_footed'
+  | 'master_smith'
+  | 'deep_delver'
+  | 'second_wind';
+
+export type StatusEffectId =
+  | 'well_fed'
+  | 'hearth_warmth'
+  | 'hungry'
+  | 'spore_poison'
+  | 'cavern_chill';
 
 export interface LootDrop {
   itemId: ItemId;
@@ -147,7 +185,15 @@ export interface ObjectDef {
   lightRadius?: number; // in tiles
   lightColor?: string;
   healAura?: boolean;
-  interactAction?: 'descend_cavern' | 'ascend_surface' | 'enter_vault' | 'exit_vault' | 'waystone' | 'workbench' | 'campfire';
+  interactAction?:
+    | 'descend_cavern'
+    | 'ascend_surface'
+    | 'enter_vault'
+    | 'exit_vault'
+    | 'waystone'
+    | 'workbench'
+    | 'campfire'
+    | 'storage';
   assetId: string;
   scale: number;
   anchorY?: number; // 0..1 vertical base contact anchor (default 0.78; tall trees/landmarks ~0.90)
@@ -164,10 +210,19 @@ export interface ItemDef {
   toolTier?: number; // 1=Wood, 2=Stone, 3=Iron
   harvestPower?: number;
   combatDamage?: number;
+  equipSlot?: 'armor' | 'charm';
+  armorBonus?: number;
+  maxHpBonus?: number;
+  maxStaminaBonus?: number;
+  moveSpeedBonus?: number;
+  attackSpeedBonus?: number;
+  critChanceBonus?: number;
   placesObjectId?: ObjectDefId;
   placesTileId?: TileId;
   healHp?: number;
   healStamina?: number;
+  hungerRestore?: number;
+  cureStatuses?: StatusEffectId[];
   iconColor: string;
   accentColor: string;
 }
@@ -183,7 +238,7 @@ export interface RecipeDef {
   outputCount: number;
   ingredients: RecipeIngredient[];
   requiresWorkbench?: boolean;
-  category: 'tools' | 'structures' | 'survival';
+  category: 'tools' | 'gear' | 'structures' | 'survival';
   description: string;
 }
 
@@ -234,6 +289,8 @@ export interface CreatureDef {
   maxHp: number;
   speed: number;
   contactDamage: number;
+  defense: number;
+  xpReward: number;
   aggroRadiusTiles: number;
   preferredRangeTiles: number;
   windupSeconds: number;
@@ -360,6 +417,7 @@ export interface ProjectileInstance {
   color: string;
   ttl: number;
   fromPlayer: boolean;
+  appliesStatus?: StatusEffectId;
 }
 
 export interface RegionRuntimeState {
@@ -370,6 +428,7 @@ export interface RegionRuntimeState {
   tiles: TileId[]; // length = width * height
   objects: PlacedObjectInstance[];
   creatures: CreatureInstance[];
+  containers: Record<string, Array<InventorySlot | null>>;
   spawnPoint: { tx: number; ty: number };
   landmarksPlaced: Array<{ landmarkId: string; tx: number; ty: number }>;
   modifiedByPlayer: boolean;
@@ -379,6 +438,36 @@ export interface RegionRuntimeState {
 export interface InventorySlot {
   itemId: ItemId;
   count: number;
+}
+
+export interface SkillProgress {
+  level: number;
+  xp: number;
+}
+
+export interface StatusEffectInstance {
+  id: StatusEffectId;
+  remainingSec: number; // -1 for aura/passive environmental statuses
+  source?: string;
+}
+
+export interface PlayerEquipmentState {
+  armor: InventorySlot | null;
+  charm: InventorySlot | null;
+}
+
+export interface PlayerRpgState {
+  level: number;
+  xp: number;
+  attributePoints: number;
+  perkPoints: number;
+  attributes: Record<AttributeId, number>;
+  skills: Record<SkillId, SkillProgress>;
+  unlockedPerks: PerkId[];
+  hunger: number;
+  maxHunger: number;
+  statusEffects: StatusEffectInstance[];
+  equipment: PlayerEquipmentState;
 }
 
 export interface PlayerRuntimeState {
@@ -395,6 +484,7 @@ export interface PlayerRuntimeState {
   activeRegionId: string;
   respawnRegionId: string;
   respawnTile: { tx: number; ty: number };
+  rpg: PlayerRpgState;
 }
 
 export interface RunStats {

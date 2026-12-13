@@ -3,6 +3,8 @@ import {
   forwardRef,
   useState,
   type ButtonHTMLAttributes,
+  type DragEvent,
+  type MouseEvent,
   type ReactNode,
 } from 'react';
 import { UI_SLICE_SPECS, type UiAssetId } from '../../data/assetManifest';
@@ -271,14 +273,25 @@ interface AssetSlotProps {
   id?: string | null;
   size?: 'sm' | 'md' | 'lg';
   active?: boolean;
+  selected?: boolean;
+  dropTarget?: boolean;
   hotkey?: string | number;
   tier?: number;
   count?: number;
   label?: string;
   emptyLabel?: string;
+  draggable?: boolean;
   onClick?: () => void;
+  onDoubleClick?: () => void;
+  onContextMenu?: (e: MouseEvent<HTMLButtonElement>) => void;
+  onDragStart?: (e: DragEvent<HTMLButtonElement>) => void;
+  onDragOver?: (e: DragEvent<HTMLButtonElement>) => void;
+  onDragLeave?: (e: DragEvent<HTMLButtonElement>) => void;
+  onDrop?: (e: DragEvent<HTMLButtonElement>) => void;
+  onDragEnd?: (e: DragEvent<HTMLButtonElement>) => void;
   ariaLabel?: string;
   title?: string;
+  dataTestId?: string;
   className?: string;
 }
 
@@ -298,14 +311,25 @@ export function AssetSlot({
   id,
   size = 'md',
   active = false,
+  selected = false,
+  dropTarget = false,
   hotkey,
   tier,
   count,
   label,
   emptyLabel,
+  draggable = false,
   onClick,
+  onDoubleClick,
+  onContextMenu,
+  onDragStart,
+  onDragOver,
+  onDragLeave,
+  onDrop,
+  onDragEnd,
   ariaLabel,
   title,
+  dataTestId,
   className = '',
 }: AssetSlotProps) {
   const idleSlotUrl = useUiAssetUrl('ui_slot_idle_9slice');
@@ -317,6 +341,12 @@ export function AssetSlot({
   );
 
   const dims = SLOT_DIMS[size];
+  const interactive = Boolean(onClick || onDoubleClick || onContextMenu || onDrop);
+  const stateRing = dropTarget
+    ? 'ring-2 ring-[#7ec989] ring-offset-1 ring-offset-[#121714]'
+    : selected
+      ? 'ring-2 ring-[#e6c37a] ring-offset-1 ring-offset-[#121714]'
+      : '';
   const baseClass = `relative rounded flex flex-col items-center justify-center shrink-0 transition-all ${
     label ? 'px-1 py-1.5' : dims.box
   } ${
@@ -327,47 +357,59 @@ export function AssetSlot({
       : active
         ? 'ui-slot-frame-active'
         : 'ui-slot-frame'
-  } ${onClick ? 'cursor-pointer hover:border-[#c9b78f]/55 ui-focus-ring' : ''} ${className}`;
+  } ${stateRing} ${interactive ? 'cursor-pointer hover:border-[#c9b78f]/55 ui-focus-ring' : ''} ${className}`;
 
   const content = (
     <>
       {hotkey !== undefined && (
-        <span className="absolute top-0.5 left-1 font-mono-num text-[10px] leading-none text-[#8c877c]">
+        <span className="absolute top-0.5 left-1 font-mono-num text-[10px] leading-none text-[#8c877c] pointer-events-none">
           {hotkey}
         </span>
       )}
       {tier !== undefined && tier > 0 && (
-        <span className="absolute top-0.5 right-1 font-mono-num text-[9px] leading-none font-semibold text-[#e8c67e]">
+        <span className="absolute top-0.5 right-1 font-mono-num text-[9px] leading-none font-semibold text-[#e8c67e] pointer-events-none">
           T{tier}
         </span>
       )}
       {id ? (
-        <AssetIcon kind={kind} id={id} className={dims.icon} />
+        <AssetIcon kind={kind} id={id} className={`${dims.icon} pointer-events-none`} />
       ) : emptyLabel ? (
-        <span className="text-[10px] text-[#52544e]">{emptyLabel}</span>
+        <span className="text-[10px] text-[#52544e] pointer-events-none">{emptyLabel}</span>
       ) : null}
       {label && (
-        <span className="text-[10px] text-[#d6d1c3] truncate max-w-full mt-0.5 leading-tight">
+        <span className="text-[10px] text-[#d6d1c3] truncate max-w-full mt-0.5 leading-tight pointer-events-none">
           {label}
         </span>
       )}
       {count !== undefined && count > 1 && (
-        <span className="absolute bottom-0.5 right-1 font-mono-num text-[11px] leading-none font-semibold text-[#f5eedc] hud-stroke">
+        <span className="absolute bottom-0.5 right-1 font-mono-num text-[11px] leading-none font-semibold text-[#f5eedc] hud-stroke pointer-events-none">
           {count}
         </span>
       )}
     </>
   );
 
-  if (onClick) {
+  if (interactive) {
     return (
       <button
         type="button"
         tabIndex={-1}
+        draggable={draggable}
+        data-testid={dataTestId}
         onClick={(e) => {
           e.currentTarget.blur();
-          onClick();
+          onClick?.();
         }}
+        onDoubleClick={(e) => {
+          e.currentTarget.blur();
+          onDoubleClick?.();
+        }}
+        onContextMenu={onContextMenu}
+        onDragStart={onDragStart}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDrop={onDrop}
+        onDragEnd={onDragEnd}
         aria-label={ariaLabel}
         title={title}
         style={slotImgStyle}
@@ -379,7 +421,13 @@ export function AssetSlot({
   }
 
   return (
-    <div aria-label={ariaLabel} title={title} style={slotImgStyle} className={baseClass}>
+    <div
+      data-testid={dataTestId}
+      aria-label={ariaLabel}
+      title={title}
+      style={slotImgStyle}
+      className={baseClass}
+    >
       {content}
     </div>
   );

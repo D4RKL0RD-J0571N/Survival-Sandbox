@@ -10,11 +10,18 @@ import type {
   ProjectileInstance,
   RecipeDef,
   RegionRuntimeState,
+  StatusEffectId,
   TileId,
 } from '../data/types';
+import { applyOrRefreshStatus, createInitialRpgState, removeStatusEffect } from './rpg';
 
 export const INVENTORY_SIZE = 16;
 export const HOTBAR_SIZE = 8;
+export const CONTAINER_SIZE = 16;
+
+export function createEmptyContainer(): Array<InventorySlot | null> {
+  return new Array(CONTAINER_SIZE).fill(null);
+}
 
 export function createInitialInventory(): Array<InventorySlot | null> {
   const slots: Array<InventorySlot | null> = new Array(INVENTORY_SIZE).fill(null);
@@ -48,6 +55,7 @@ export function createInitialPlayer(
     activeRegionId: startRegionId,
     respawnRegionId: startRegionId,
     respawnTile: { ...spawnTile },
+    rpg: createInitialRpgState(),
   };
 }
 
@@ -113,10 +121,282 @@ export function consumeItemFromInventory(
   return true;
 }
 
+export function consumeFromSlot(
+  inventory: Array<InventorySlot | null>,
+  slotIndex: number,
+  amount = 1
+): boolean {
+  if (amount <= 0 || slotIndex < 0 || slotIndex >= inventory.length) return false;
+  const slot = inventory[slotIndex];
+  if (!slot || slot.count < amount) return false;
+  slot.count -= amount;
+  if (slot.count <= 0) {
+    inventory[slotIndex] = null;
+  }
+  return true;
+}
+
+export interface SwapSlotsResult {
+  changed: boolean;
+  action: 'noop' | 'swap' | 'merge';
+}
+
+/**
+ * Swaps two inventory slots, or merges stacks when both slots contain the same
+ * stackable item and the destination slot has spare capacity.
+ */
+export function swapInventorySlots(
+  inventory: Array<InventorySlot | null>,
+  fromIndex: number,
+  toIndex: number
+): SwapSlotsResult {
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= inventory.length ||
+    toIndex >= inventory.length
+  ) {
+    return { changed: false, action: 'noop' };
+  }
+  const src = inventory[fromIndex];
+  const dst = inventory[toIndex];
+  if (!src && !dst) {
+    return { changed: false, action: 'noop' };
+  }
+  if (src && dst && src.itemId === dst.itemId) {
+    const maxStack = ITEMS[dst.itemId].maxStack;
+    if (dst.count < maxStack) {
+      const moved = Math.min(src.count, maxStack - dst.count);
+      dst.count += moved;
+      src.count -= moved;
+      if (src.count <= 0) {
+        inventory[fromIndex] = null;
+      }
+      return { changed: true, action: 'merge' };
+    }
+  }
+  inventory[fromIndex] = dst;
+  inventory[toIndex] = src;
+  return { changed: true, action: 'swap' };
+}
+
+export interface EquipSlotResult {
+  activeHotbarIndex: number;
+  moved: boolean;
+  targetIndex: number;
+}
+
+/**
+ * Equips any inventory slot (0..15):
+ * - Hotbar slots (0..7) simply become the active hand slot.
+ * - Reserve satchel slots (8..15) move into the first empty hotbar slot, or swap
+ *   with the currently active hotbar slot when all 8 hotbar slots are full.
+ */
+export function equipInventorySlot(
+  inventory: Array<InventorySlot | null>,
+  slotIndex: number,
+  currentHotbarIndex: number
+): EquipSlotResult {
+  const safeCurrent = Math.max(0, Math.min(HOTBAR_SIZE - 1, currentHotbarIndex));
+  if (slotIndex < 0 || slotIndex >= inventory.length) {
+    return { activeHotbarIndex: safeCurrent, moved: false, targetIndex: safeCurrent };
+  }
+  if (slotIndex < HOTBAR_SIZE) {
+    return { activeHotbarIndex: slotIndex, moved: false, targetIndex: slotIndex };
+  }
+  if (!inventory[slotIndex]) {
+    return { activeHotbarIndex: safeCurrent, moved: false, targetIndex: safeCurrent };
+  }
+
+  let targetIndex = -1;
+  for (let i = 0; i < HOTBAR_SIZE; i++) {
+    if (!inventory[i]) {
+      targetIndex = i;
+      break;
+    }
+  }
+  if (targetIndex < 0) {
+    targetIndex = safeCurrent;
+  }
+
+  swapInventorySlots(inventory, slotIndex, targetIndex);
+  return { activeHotbarIndex: targetIndex, moved: true, targetIndex };
+}
+
+export function findFirstConsumableSlot(
+  inventory: ReadonlyArray<InventorySlot | null>
+): number {
+  for (let i = 0; i < inventory.length; i++) {
+    const slot = inventory[i];
+    if (slot && ITEMS[slot.itemId]?.category === 'consumable') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+export interface ConsumeSlotResult {
+  consumed: boolean;
+  reason?: 'empty' | 'not_consumable' | 'full';
+  itemId?: ItemId;
+  hpRestored: number;
+  staminaRestored: number;
+  hungerRestored: number;
+  curedStatuses: StatusEffectId[];
+}
+
+/**
+ * Consumes 1 unit from a specific inventory slot, restoring Vitality, Stamina,
+ * Hunger, and curing any listed status effects. Refuses cleanly with reason='full'
+ * when all relevant meters are full and no curable status effect is active.
+ */
+export function consumeItemAtSlot(
+  player: Pick<PlayerRuntimeState, 'hp' | 'maxHp' | 'stamina' | 'maxStamina' | 'inventory'> & {
+    rpg?: PlayerRuntimeState['rpg'];
+  },
+  slotIndex: number,
+  healingMultiplier = 1.0
+): ConsumeSlotResult {
+  if (slotIndex < 0 || slotIndex >= player.inventory.length) {
+    return {
+      consumed: false,
+      reason: 'empty',
+      hpRestored: 0,
+      staminaRestored: 0,
+      hungerRestored: 0,
+      curedStatuses: [],
+    };
+  }
+  const slot = player.inventory[slotIndex];
+  if (!slot) {
+    return {
+      consumed: false,
+      reason: 'empty',
+      hpRestored: 0,
+      staminaRestored: 0,
+      hungerRestored: 0,
+      curedStatuses: [],
+    };
+  }
+  const def = ITEMS[slot.itemId];
+  if (!def || def.category !== 'consumable') {
+    return {
+      consumed: false,
+      reason: 'not_consumable',
+      itemId: slot.itemId,
+      hpRestored: 0,
+      staminaRestored: 0,
+      hungerRestored: 0,
+      curedStatuses: [],
+    };
+  }
+
+  const hpGap = Math.max(0, player.maxHp - player.hp);
+  const staGap = Math.max(0, player.maxStamina - player.stamina);
+  const hungerGap = player.rpg
+    ? Math.max(0, player.rpg.maxHunger - player.rpg.hunger)
+    : 0;
+  const curableMatches =
+    player.rpg && def.cureStatuses
+      ? def.cureStatuses.filter((stId) =>
+          player.rpg!.statusEffects.some((active) => active.id === stId)
+        )
+      : [];
+
+  if (
+    hpGap <= 0 &&
+    staGap <= 0 &&
+    (hungerGap <= 0 || !(def.hungerRestore && def.hungerRestore > 0)) &&
+    curableMatches.length === 0
+  ) {
+    return {
+      consumed: false,
+      reason: 'full',
+      itemId: slot.itemId,
+      hpRestored: 0,
+      staminaRestored: 0,
+      hungerRestored: 0,
+      curedStatuses: [],
+    };
+  }
+
+  const rawHeal = Math.round((def.healHp ?? 0) * healingMultiplier);
+  const hpRestored = Math.round(Math.min(hpGap, rawHeal));
+  const staminaRestored = Math.round(Math.min(staGap, def.healStamina ?? 0));
+  const hungerRestored = player.rpg
+    ? Math.round(Math.min(hungerGap, def.hungerRestore ?? 0))
+    : 0;
+
+  player.hp = Math.min(player.maxHp, player.hp + rawHeal);
+  player.stamina = Math.min(player.maxStamina, player.stamina + (def.healStamina ?? 0));
+
+  const curedStatuses: StatusEffectId[] = [];
+  if (player.rpg) {
+    if (def.hungerRestore && def.hungerRestore > 0) {
+      player.rpg.hunger = Math.min(
+        player.rpg.maxHunger,
+        player.rpg.hunger + def.hungerRestore
+      );
+      if (player.rpg.hunger >= 25) {
+        removeStatusEffect(player.rpg, 'hungry');
+      }
+      if (player.rpg.hunger >= 75) {
+        applyOrRefreshStatus(
+          player.rpg,
+          'well_fed',
+          def.id === 'field_ration' ? 45 : 22,
+          def.name
+        );
+      }
+    }
+    for (const stId of curableMatches) {
+      if (removeStatusEffect(player.rpg, stId)) {
+        curedStatuses.push(stId);
+      }
+    }
+  }
+
+  consumeFromSlot(player.inventory, slotIndex, 1);
+
+  return {
+    consumed: true,
+    itemId: slot.itemId,
+    hpRestored,
+    staminaRestored,
+    hungerRestored,
+    curedStatuses,
+  };
+}
+
+/**
+ * Transfers all or part of a slot from `sourceInv[sourceIdx]` into `destInv`
+ * (stacking onto compatible stacks first, then empty slots).
+ */
+export function quickTransferSlot(
+  sourceInv: Array<InventorySlot | null>,
+  sourceIdx: number,
+  destInv: Array<InventorySlot | null>
+): { moved: number; itemId?: ItemId } {
+  if (sourceIdx < 0 || sourceIdx >= sourceInv.length) return { moved: 0 };
+  const slot = sourceInv[sourceIdx];
+  if (!slot || slot.count <= 0) return { moved: 0 };
+  const added = addItemToInventory(destInv, slot.itemId, slot.count);
+  if (added <= 0) return { moved: 0, itemId: slot.itemId };
+  const itemId = slot.itemId;
+  slot.count -= added;
+  if (slot.count <= 0) {
+    sourceInv[sourceIdx] = null;
+  }
+  return { moved: added, itemId };
+}
+
 export function canCraftRecipe(
   inventory: ReadonlyArray<InventorySlot | null>,
-  recipe: RecipeDef
+  recipe: RecipeDef,
+  nearWorkbench = true
 ): boolean {
+  if (recipe.requiresWorkbench && !nearWorkbench) return false;
   return recipe.ingredients.every(
     (ing) => countItemInInventory(inventory, ing.itemId) >= ing.count
   );
@@ -124,11 +404,15 @@ export function canCraftRecipe(
 
 export function craftRecipe(
   inventory: Array<InventorySlot | null>,
-  recipeId: string
+  recipeId: string,
+  nearWorkbench = false
 ): { ok: boolean; recipe?: RecipeDef; reason?: string } {
   const recipe = RECIPES.find((r) => r.id === recipeId);
   if (!recipe) return { ok: false, reason: 'Unknown recipe' };
-  if (!canCraftRecipe(inventory, recipe)) {
+  if (recipe.requiresWorkbench && !nearWorkbench) {
+    return { ok: false, reason: 'Requires an Artisan Workbench nearby' };
+  }
+  if (!canCraftRecipe(inventory, recipe, nearWorkbench)) {
     return { ok: false, reason: 'Missing required materials' };
   }
   // Check capacity before consuming
@@ -191,7 +475,8 @@ export interface HarvestCheckResult {
 export function evaluateObjectHarvest(
   obj: PlacedObjectInstance,
   equippedSlot: InventorySlot | null,
-  miningSpeedMultiplier = 1.0
+  miningSpeedMultiplier = 1.0,
+  extraHarvestPower = 0
 ): HarvestCheckResult {
   const def = OBJECTS[obj.defId];
   if (!def.destructible) {
@@ -212,7 +497,7 @@ export function evaluateObjectHarvest(
   } else if (def.preferredTool === 'pickaxe' && tool.toolCategory !== 'pickaxe') {
     multiplier *= 0.65;
   }
-  const damage = Math.max(4, Math.round(tool.harvestPower * multiplier));
+  const damage = Math.max(4, Math.round((tool.harvestPower + extraHarvestPower) * multiplier));
   return { allowed: true, damage };
 }
 
@@ -670,6 +955,7 @@ export function stepCreaturesAI(
             color: def.accentColor,
             ttl: 2.2,
             fromPlayer: false,
+            appliesStatus: 'spore_poison',
           });
           c.stateTimer = 0.12;
         } else if (def.behavior === 'los_charger') {
